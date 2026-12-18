@@ -55,6 +55,32 @@ class StateRoundTrip(unittest.TestCase):
         self.assertEqual(st["iterations"], 1)        # not 999
         self.assertEqual(st["consecutive_green"], 1)  # not 42
 
+    def test_marker_carries_state_and_survives_comment_closers(self):
+        state_mod.init_log(self.path, "demo", "run-1")
+        state_mod.append_iteration(self.path, {
+            "iteration": 1, "maker": "m", "checker": "c",
+            "signals": {"note": {"text": "a --> b <!-- c"}}, "until": "x",
+            "met": False, "consecutive_green": 0, "elapsed_minutes": 0,
+            "stop_reason": "stalled",
+            "checks": {"tests": {"pass": False, "exit": 2, "timed_out": False,
+                                 "output": "```\nE  assert 1 == 2"}},
+        })
+        st = state_mod.load_state(self.path)
+        self.assertEqual(st["state"], "stalled")
+        self.assertEqual(st["last_signals"]["note"]["text"], "a --> b <!-- c")
+        with open(self.path) as f:
+            text = f.read()
+        self.assertIn("````text", text)  # fence longer than the output's backticks
+        self.assertIn("`tests`: FAIL (exit 2)", text)
+
+    def test_terminal_section(self):
+        state_mod.init_log(self.path, "demo", "run-1")
+        state_mod.append_terminal(self.path, {"state": "error", "detail": "maker failed",
+                                              "iteration": 3, "consecutive_green": 1})
+        st = state_mod.load_state(self.path)
+        self.assertEqual((st["state"], st["iterations"], st["consecutive_green"]),
+                         ("error", 3, 1))
+
     def test_init_log_is_idempotent(self):
         state_mod.init_log(self.path, "demo", "run-1")
         with open(self.path) as f:

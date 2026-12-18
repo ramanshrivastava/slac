@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-slac_lint.py — the SLAC type-checker + linter (SLAC v0.0.1).
+slac_lint.py — the SLAC type-checker + linter (SLAC v0.1.0).
 
-Zero-dependency: runs on a stock Python 3.8+. If PyYAML is installed it is used
-for frontmatter parsing; otherwise a small bundled parser handles the SLAC subset.
+Zero-dependency: runs on a stock Python 3.9+. If PyYAML is installed it is used
+for frontmatter parsing; otherwise a small bundled parser handles the SLAC subset
+(see frontmatter.py; both give the same data, SLAC_NO_PYYAML=1 forces the bundled one).
 
 It runs three ordered stages and stops at the first that produces a hard error:
 
@@ -21,26 +22,35 @@ Usage:
 """
 
 import argparse
-import ast
 import difflib
 import json
+import keyword
 import os
 import re
 import sys
+
+from . import until as until_mod
+from .checks import CHECK_FIELDS, pass_expression_error
+from .frontmatter import (  # noqa: F401  (split/parse are re-exported)
+    SlacSyntax, active_parser, parse_frontmatter, split_frontmatter,
+)
+from .ir import ALWAYS_SIGNALS as _ALWAYS, CHECKER_ROOT
+from .protect import pattern_error
 
 SCHEMA_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                            "slac.schema.json")
 
 ERROR_NAMES = {
     "SLACSyntaxError", "MissingFieldError", "UnknownFieldError",
-    "TypeError", "ValueError",
+    "TypeError", "ValueError", "SignalAttributeError",
 }
 WARNING_NAMES = {
     "NoCheckerWarning", "NoStateWarning", "UnreachableStopWarning",
-    "NoBoundaryWarning", "RunawayWarning",
+    "NoBoundaryWarning", "RunawayWarning", "NoChecksWarning",
+    "UnusedCheckerWarning", "NoProtectWarning",
 }
 
-ALWAYS_SIGNALS = {"iteration", "consecutive_green", "elapsed_minutes"}
+ALWAYS_SIGNALS = set(_ALWAYS)
 
 DEFAULT_FIXSAFETY = {
     "SLACSyntaxError": "needs-human",
@@ -53,6 +63,10 @@ DEFAULT_FIXSAFETY = {
     "UnreachableStopWarning": "review",
     "NoBoundaryWarning": "review",
     "RunawayWarning": "review",
+    "SignalAttributeError": "review",
+    "NoChecksWarning": "needs-human",
+    "UnusedCheckerWarning": "review",
+    "NoProtectWarning": "review",
 }
 
 
@@ -75,274 +89,6 @@ class Diagnostic:
             "fixSafety": self.fix_safety,
             "severity": self.severity,
         }
-
-
-# --------------------------------------------------------------------------- #
-# Frontmatter splitting
-# --------------------------------------------------------------------------- #
-def split_frontmatter(text):
-    """Return (frontmatter_text, body_text, fm_start_line). Raise on malformed."""
-    lines = text.split("\n")
-    i = 0
-    while i < len(lines) and lines[i].strip() == "":
-        i += 1
-    if i >= len(lines) or lines[i].strip() != "---":
-        raise SlacSyntax("file must start with a '---' YAML frontmatter block")
-    fm_start = i + 1  # first frontmatter content line (0-based)
-    j = fm_start
-    while j < len(lines) and lines[j].strip() != "---":
-        j += 1
-    if j >= len(lines):
-        raise SlacSyntax("frontmatter block is not closed with '---'")
-    fm_text = "\n".join(lines[fm_start:j])
-    body_text = "\n".join(lines[j + 1:])
-    return fm_text, body_text, fm_start + 1  # 1-based abs line of fm content
-
-
-class SlacSyntax(Exception):
-    pass
-
-
-# --------------------------------------------------------------------------- #
-# YAML parsing — PyYAML if available, else a bundled subset parser
-# --------------------------------------------------------------------------- #
-def parse_frontmatter(fm_text):
-    try:
-        import yaml  # type: ignore
-        data = yaml.safe_load(fm_text)
-        if data is None:
-            data = {}
-        if not isinstance(data, dict):
-            raise SlacSyntax("frontmatter must be a mapping")
-        return data
-    except ImportError:
-        return _bundled_parse(fm_text)
-
-
-def _indent(s):
-    return len(s) - len(s.lstrip(" "))
-
-
-def _strip_comment(s):
-    out, quote, i = [], None, 0
-    while i < len(s):
-        c = s[i]
-        if quote:
-            out.append(c)
-            if c == quote:
-                quote = None
-        elif c in ('"', "'"):
-            quote = c
-            out.append(c)
-        elif c == "#" and (i == 0 or s[i - 1] in " \t"):
-            break
-        else:
-            out.append(c)
-        i += 1
-    return "".join(out).rstrip()
-
-
-def _is_blank_or_comment(s):
-    t = _strip_comment(s).strip()
-    return t == ""
-
-
-def _has_top_level_colon(s):
-    quote, depth = None, 0
-    for i, c in enumerate(s):
-        if quote:
-            if c == quote:
-                quote = None
-        elif c in ('"', "'"):
-            quote = c
-        elif c in "[{":
-            depth += 1
-        elif c in "]}":
-            depth -= 1
-        elif c == ":" and depth == 0:
-            if i + 1 >= len(s) or s[i + 1] in " \t":
-                return True
-    return False
-
-
-def _scalar(s):
-    s = s.strip()
-    if s == "":
-        return None
-    if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
-        return s[1:-1]
-    if s.startswith("["):
-        return _flow_seq(s)
-    if s.startswith("{"):
-        return _flow_map(s)
-    low = s.lower()
-    if low in ("true",):
-        return True
-    if low in ("false",):
-        return False
-    if low in ("null", "~"):
-        return None
-    t = s.replace("_", "")
-    if re.fullmatch(r"[+-]?\d+", t):
-        return int(t)
-    if re.fullmatch(r"[+-]?\d*\.\d+", t):
-        return float(t)
-    return s
-
-
-def _split_top_commas(s):
-    parts, quote, depth, cur = [], None, 0, []
-    for c in s:
-        if quote:
-            cur.append(c)
-            if c == quote:
-                quote = None
-        elif c in ('"', "'"):
-            quote = c
-            cur.append(c)
-        elif c in "[{":
-            depth += 1
-            cur.append(c)
-        elif c in "]}":
-            depth -= 1
-            cur.append(c)
-        elif c == "," and depth == 0:
-            parts.append("".join(cur))
-            cur = []
-        else:
-            cur.append(c)
-    if "".join(cur).strip():
-        parts.append("".join(cur))
-    return parts
-
-
-def _flow_seq(s):
-    inner = s.strip()[1:-1]
-    return [_scalar(p.strip()) for p in _split_top_commas(inner)]
-
-
-def _flow_map(s):
-    inner = s.strip()[1:-1]
-    out = {}
-    for part in _split_top_commas(inner):
-        k, _, v = part.partition(":")
-        out[k.strip()] = _scalar(v.strip())
-    return out
-
-
-def _bundled_parse(fm_text):
-    lines = fm_text.split("\n")
-    value, _ = _parse_block(lines, 0)
-    if value is None:
-        return {}
-    if not isinstance(value, dict):
-        raise SlacSyntax("frontmatter must be a mapping")
-    return value
-
-
-def _next_meaningful(lines, i):
-    while i < len(lines) and _is_blank_or_comment(lines[i]):
-        i += 1
-    return i
-
-
-def _parse_block(lines, i):
-    i = _next_meaningful(lines, i)
-    if i >= len(lines):
-        return None, i
-    content = _strip_comment(lines[i]).strip()
-    if content.startswith("-"):
-        return _parse_sequence(lines, i, _indent(_strip_comment(lines[i])))
-    if _has_top_level_colon(content):
-        return _parse_mapping(lines, i, _indent(_strip_comment(lines[i])))
-    return _scalar(content), i + 1
-
-
-def _parse_mapping(lines, i, indent):
-    result = {}
-    while True:
-        i = _next_meaningful(lines, i)
-        if i >= len(lines):
-            break
-        stripped = _strip_comment(lines[i])
-        cur = _indent(stripped)
-        if cur != indent or stripped.strip().startswith("-"):
-            break
-        content = stripped.strip()
-        key, _, val = content.partition(":")
-        key, val = key.strip(), val.strip()
-        if val == "":
-            i = _next_meaningful(lines, i + 1)
-            if i < len(lines) and _indent(_strip_comment(lines[i])) > indent:
-                child, i = _parse_block(lines, i)
-                result[key] = child
-            else:
-                result[key] = None
-        elif val in ("|", "|-", "|+", ">", ">-", ">+"):
-            block, i = _collect_block_scalar(lines, i + 1, indent)
-            result[key] = block
-        else:
-            result[key] = _scalar(val)
-            i += 1
-    return result, i
-
-
-def _collect_block_scalar(lines, i, parent_indent):
-    captured = []
-    base = None
-    while i < len(lines):
-        raw = lines[i]
-        if raw.strip() == "":
-            captured.append("")
-            i += 1
-            continue
-        if _indent(raw) <= parent_indent:
-            break
-        if base is None:
-            base = _indent(raw)
-        captured.append(raw[base:])
-        i += 1
-    while captured and captured[-1] == "":
-        captured.pop()
-    return "\n".join(captured), i
-
-
-def _parse_sequence(lines, i, indent):
-    items = []
-    while True:
-        i = _next_meaningful(lines, i)
-        if i >= len(lines):
-            break
-        stripped = _strip_comment(lines[i])
-        if _indent(stripped) != indent or not stripped.strip().startswith("-"):
-            break
-        lstripped = stripped.strip()
-        after = lstripped[1:]
-        n_spaces = len(after) - len(after.lstrip(" "))
-        child_indent = indent + 1 + n_spaces
-        rest = after.strip()
-        sub = []
-        if rest != "":
-            sub.append(" " * child_indent + rest)
-        i += 1
-        while i < len(lines):
-            nxt = _strip_comment(lines[i])
-            if nxt.strip() == "":
-                i += 1
-                continue
-            if _indent(nxt) >= child_indent and not (
-                _indent(nxt) == indent and nxt.strip().startswith("-")
-            ):
-                sub.append(nxt)
-                i += 1
-            else:
-                break
-        if sub:
-            val, _ = _parse_block(sub, 0)
-            items.append(val)
-        else:
-            items.append(None)
-    return items, i
 
 
 # --------------------------------------------------------------------------- #
@@ -432,7 +178,8 @@ def _validate(value, schema, root, path):
                 errs.append(("MissingFieldError",
                              "required field %s is missing" % _p(path + [req]),
                              path + [req]))
-        if schema.get("additionalProperties", True) is False:
+        extra = schema.get("additionalProperties", True)
+        if extra is False:
             allowed = set(props.keys())
             for k in value:
                 if k not in allowed:
@@ -441,6 +188,17 @@ def _validate(value, schema, root, path):
                     errs.append(("UnknownFieldError",
                                  "'%s' is not a valid field here%s" % (k, hint),
                                  path + [k]))
+        elif isinstance(extra, dict):  # a schema every undeclared key's value must meet
+            for k in value:
+                if k not in props:
+                    errs += _validate(value[k], extra, root, path + [k])
+        name_pattern = (schema.get("propertyNames") or {}).get("pattern")
+        if name_pattern:
+            for k in value:
+                if not re.search(name_pattern, str(k)):
+                    errs.append(("ValueError",
+                                 "%s has an invalid name '%s' (must match %s)"
+                                 % (_p(path), k, name_pattern), path + [str(k)]))
         for k, sub in props.items():
             if k in value:
                 errs += _validate(value[k], sub, root, path + [k])
@@ -465,7 +223,7 @@ def _validate(value, schema, root, path):
 
 
 def _suggest(key, allowed):
-    m = difflib.get_close_matches(key, list(allowed), n=1, cutoff=0.7)
+    m = difflib.get_close_matches(str(key), list(allowed), n=1, cutoff=0.7)
     return m[0] if m else None
 
 
@@ -500,29 +258,14 @@ def _p(path):
 
 
 # --------------------------------------------------------------------------- #
-# `until` expression analysis
+# `until` expression analysis (the grammar lives in until.py)
 # --------------------------------------------------------------------------- #
-_ALLOWED_AST = (
-    ast.Expression, ast.BoolOp, ast.And, ast.Or, ast.UnaryOp, ast.Not,
-    ast.Compare, ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE,
-    ast.Name, ast.Attribute, ast.Load, ast.Constant,
-)
+ALLOWED_AST = until_mod.ALLOWED_NODES
 
 
 def analyze_until(expr):
     """Return (is_expression, root_names) or (False, set()) if it's prose."""
-    try:
-        tree = ast.parse(expr.strip(), mode="eval")
-    except SyntaxError:
-        return False, set()
-    roots = set()
-    for node in ast.walk(tree):
-        if not isinstance(node, _ALLOWED_AST):
-            return False, set()  # has a call/subscript/etc → treat as prose
-        if isinstance(node, ast.Name):
-            roots.add(node.id)
-    # An attribute root like ci.green surfaces as Name('ci'); a bare Name too.
-    return True, roots
+    return until_mod.analyze(expr)
 
 
 # --------------------------------------------------------------------------- #
@@ -533,10 +276,15 @@ def lint_text(text, schema):
 
     # Stage 1: OKF conformance --------------------------------------------- #
     try:
-        fm_text, body, _ = split_frontmatter(text)
+        fm_text, body, fm_line = split_frontmatter(text)
+    except SlacSyntax as e:
+        return [Diagnostic("SLACSyntaxError", e.message, line=e.line or 1)]
+    try:
         data = parse_frontmatter(fm_text)
     except SlacSyntax as e:
-        return [Diagnostic("SLACSyntaxError", str(e), line=1)]
+        # e.line is relative to the frontmatter; report it as a file line.
+        line = fm_line + e.line - 1 if e.line else fm_line
+        return [Diagnostic("SLACSyntaxError", e.message, line=line)]
 
     if not isinstance(data, dict):
         return [Diagnostic("SLACSyntaxError", "frontmatter must be a mapping", line=1)]
@@ -556,60 +304,123 @@ def lint_text(text, schema):
         return diags
 
     # Stage 3: semantic lint ----------------------------------------------- #
+    return _semantic(data, body, file_lines)
+
+
+def _semantic(data, body, file_lines):
+    """Footguns the schema can't see. Errors here still refuse the loop."""
     diags = []
 
-    # 3a. body must contain a `# Goal` heading
+    def add(name, message, key=None):
+        diags.append(Diagnostic(name, message, line=find_line(file_lines, key) if key else None))
+
     if not re.search(r"(?m)^\#\s+Goal\b", body):
-        diags.append(Diagnostic("MissingFieldError",
-                                "body is missing a required '# Goal' section",
-                                line=None))
+        add("MissingFieldError", "body is missing a required '# Goal' section")
 
     agents = data.get("agents", {})
-    if "checker" not in agents:
-        diags.append(Diagnostic("NoCheckerWarning",
-                                "'maker' has no 'checker' — it will grade its own "
-                                "work (the /goal footgun). Add agents.checker.",
-                                line=find_line(file_lines, "agents")))
+    has_checker = "checker" in agents
+    checks = data.get("checks") or {}
+    until = data.get("until", "")
+    tree = until_mod.parse(until)
+    if not has_checker:
+        add("NoCheckerWarning",
+            "'maker' has no 'checker' — nothing but the checks verifies its work%s. "
+            "Add agents.checker." % ("" if tree is not None else
+                                     ", and a prose `until` can never be met without one"),
+            "agents")
 
     if "state" not in data:
-        diags.append(Diagnostic("NoStateWarning",
-                                "no 'state' set — the loop has no memory between "
-                                "runs. Defaults to ./log.md; set it explicitly.",
-                                line=None))
+        add("NoStateWarning", "no 'state' set — the loop has no memory between "
+            "runs. Defaults to ./log.md; set it explicitly.")
 
     boundaries = data.get("boundaries") or {}
     if not boundaries.get("never"):
-        diags.append(Diagnostic("NoBoundaryWarning",
-                                "no 'boundaries.never' — the loop has no hard stops.",
-                                line=find_line(file_lines, "boundaries")))
+        add("NoBoundaryWarning", "no 'boundaries.never' — the loop has no hard stops.",
+            "boundaries")
 
-    has_budget = bool(data.get("budget"))
-    if "max_iterations" not in data and not has_budget:
-        diags.append(Diagnostic("RunawayWarning",
-                                "no 'max_iterations' and no 'budget' — the loop can "
-                                "run forever. Add at least one cap.",
-                                line=None))
+    if "max_iterations" not in data and not data.get("budget"):
+        add("RunawayWarning", "no 'max_iterations' and no 'budget' — the loop can "
+            "run forever. Add at least one cap.")
 
-    # 3b. `until` reachability (only for the expression form)
-    declared = set()
-    for item in data.get("context", []):
-        if isinstance(item, dict) and "signal" in item:
-            declared.add(item["signal"])
-    until = data.get("until", "")
-    if isinstance(until, str):
-        is_expr, roots = analyze_until(until)
-        if is_expr:
-            allowed = declared | ALWAYS_SIGNALS
-            for name in sorted(roots):
-                if name not in allowed:
-                    diags.append(Diagnostic(
-                        "UnreachableStopWarning",
-                        "until references signal '%s', which nothing produces "
-                        "(declare it with a context item `- signal: %s`)."
-                        % (name, name),
-                        line=find_line(file_lines, "until")))
+    declared = {item["signal"] for item in data.get("context", [])
+                if isinstance(item, dict) and "signal" in item}
+    _lint_checks(checks, declared, add)
+    for pattern in data.get("protect") or []:
+        reason = pattern_error(pattern)
+        if reason:
+            add("ValueError", "protect entry %r %s" % (pattern, reason), "protect")
+    if checks and not data.get("protect"):
+        add("NoProtectWarning", "'checks' but no 'protect' — the maker can edit the "
+            "tests or config the checks run. List them under protect.", "checks")
 
+    if tree is None:
+        if not checks:
+            add("NoChecksWarning", "no 'checks' — the prose `until` is judged by a "
+                "model alone. Add checks: commands the engine runs itself.", "until")
+        return diags
+    _lint_until(tree, set(checks), declared, has_checker, add)
     return diags
+
+
+def _lint_checks(checks, declared, add):
+    for name, spec in checks.items():
+        clash = ("the declared signal '%s'" % name if name in declared else
+                 "an always-available signal" if name in ALWAYS_SIGNALS else
+                 "the reserved name 'checker'" if name == CHECKER_ROOT else
+                 "a Python keyword" if keyword.iskeyword(name) else None)
+        if clash:
+            add("ValueError", "check name '%s' collides with %s; rename the check"
+                % (name, clash), name)
+        reason = pass_expression_error(spec.get("pass") or "exit == 0")
+        if reason:
+            add("ValueError", "'checks.%s.pass' %s (e.g. `exit == 0`)" % (name, reason),
+                "pass")
+
+
+def _lint_until(tree, check_names, declared, has_checker, add):
+    refs = until_mod.references(tree)
+    roots = {root for root, _ in refs}
+    known = declared | ALWAYS_SIGNALS | check_names | {CHECKER_ROOT}
+    for name in sorted(roots - known):
+        add("UnreachableStopWarning", "until references signal '%s', which nothing "
+            "produces (declare it with a context item `- signal: %s`, or add a "
+            "check named %s)." % (name, name, name), "until")
+    if CHECKER_ROOT in roots and not has_checker:
+        add("UnreachableStopWarning", "until reads 'checker.approved' but no checker "
+            "is declared, so it is never set. Add agents.checker.", "until")
+
+    seen = set()
+    for root, attrs in refs:
+        problem = _attribute_problem(root, attrs, check_names)
+        if problem and (root, attrs) not in seen:
+            seen.add((root, attrs))
+            add("SignalAttributeError", problem, "until")
+
+    if not roots & check_names:
+        add("NoChecksWarning", "`until` reads no engine-run check — every fact it "
+            "depends on is reported by a model. Add checks and read e.g. "
+            "`tests.pass`.", "until")
+    if has_checker and not roots - check_names - ALWAYS_SIGNALS:
+        add("UnusedCheckerWarning", "a checker is declared but `until` reads no "
+            "checker signal and not 'checker.approved', so it is never called. Add "
+            "`and checker.approved`, or remove the checker.", "checker")
+
+
+def _attribute_problem(root, attrs, check_names):
+    """Why `root.attrs` is not a field an engine-owned name defines, or None."""
+    path = ".".join((root,) + attrs)
+    if root in check_names:
+        if len(attrs) == 1 and attrs[0] in CHECK_FIELDS:
+            return None
+        hint = _suggest(attrs[0], CHECK_FIELDS) if attrs else None
+        return ("until reads '%s', but a check only defines %s%s" % (
+            path, ", ".join("%s.%s" % (root, f) for f in CHECK_FIELDS),
+            " — did you mean '%s.%s'?" % (root, hint) if hint else ""))
+    if root == CHECKER_ROOT and attrs != ("approved",):
+        return "until reads '%s', but 'checker' only defines checker.approved" % path
+    if root in ALWAYS_SIGNALS and attrs:
+        return "until reads '%s', but '%s' is a number with no fields" % (path, root)
+    return None
 
 
 # --------------------------------------------------------------------------- #
@@ -618,6 +429,35 @@ def lint_text(text, schema):
 def load_schema():
     with open(SCHEMA_PATH, "r", encoding="utf-8") as f:
         return json.load(f)
+
+
+EXIT_REFUSED = 2  # `slac run` / `slac compile`: the loop does not lint clean
+
+
+def preflight(path, out, verb, warn=None):
+    """The gate before `slac run` and `slac compile`: refuse a loop with errors.
+
+    Returns (text, None) when the loop may proceed (warnings are passed to
+    `warn`, default `out`), else (None, EXIT_REFUSED) after saying why.
+    """
+    warn = warn or out
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except OSError as e:
+        out("cannot read %s: %s" % (path, e))
+        return None, EXIT_REFUSED
+    diags = lint_text(text, load_schema())
+    errors = [d for d in diags if d.severity == "error"]
+    if errors:
+        out("Refusing to %s %s — %d error(s). Fix them first (`slac lint %s`):"
+            % (verb, path, len(errors), path))
+        for d in errors:
+            out("  %s: %s" % (d.name, d.message))
+        return None, EXIT_REFUSED
+    for d in diags:
+        warn("warning: %s: %s" % (d.name, d.message))
+    return text, None
 
 
 def run(files, as_json=False, strict=False):

@@ -1,58 +1,73 @@
 # Mapping: SLAC → Codex (`/goal`)
 
-How a validated `.slac.md` *lowers* onto OpenAI Codex's loop primitives. This is the
-"back-end" of the SLAC compiler for the Codex target.
+How a validated `.slac.md` *lowers* onto OpenAI Codex's goals. This is the Codex
+back end of the SLAC compiler: `slac compile THE_FILE --target codex` emits it,
+with a loss report (SPEC §9.3, §9.4).
 
-> Source read for this mapping (Codex repo):
-> `codex-rs/core/src/goals.rs`, `codex-rs/core/src/tools/handlers/multi_agents_spec.rs`,
-> `codex-rs/state/src/runtime/agent_jobs.rs`, `codex-rs/core/src/config_toml.rs`.
+> **Source:** the official cookbook,
+> [Using goals in Codex](https://developers.openai.com/cookbook/examples/codex/using_goals_in_codex).
+> Only what that page states is stated as fact here. Everything else is marked
+> **unverified**; do not rely on it.
 
-## What `/goal` actually is
+## What a Codex goal is (verified)
 
-A thread-scoped goal in `goals.rs`:
+- A goal is set with **`/goal <outcome>`**. `/goal`, `/goal pause`,
+  `/goal resume` and `/goal clear` manage it.
+- **The working model marks the goal complete.** In the cookbook's words: "The
+  model can start a Goal and can mark an existing Goal complete only when the
+  evidence supports completion." There is **no separate evaluator**.
+- So **verification is written into the goal text**, e.g. "…, verified by the
+  checkout benchmark, while keeping the correctness suite green".
+- A goal can be **budget-limited**: when the budget is reached, Codex stops
+  substantive work and summarises.
+- Goals are **persisted thread state**.
+- Goals are available from **Codex 0.128.0**.
 
-```
-Goal {
-  objective: String,        // the goal text
-  token_budget: Option<..>, // optional ceiling
-  status: Active | Paused | Blocked | UsageLimited | BudgetLimited | Complete,
-}
-```
+## Not stated by the official page (unverified)
 
-After each turn while `Active`, a hidden continuation prompt is injected; the model
-audits its own progress and calls `update_goal(status="complete")` when it judges
-itself done. It stops on budget exhaustion, 3+ blocked turns, or self-declared
-completion.
+- **How a budget is set, and whether it is counted in tokens.**
+- Any command-line **flags**.
+- **Headless** use, or using a goal with **`codex exec`**.
+- **Tool names**, such as `create_goal` or `update_goal`.
+- Any **turn or time limit** on a goal.
 
-**Crucial gap:** completion is **self-evaluated by the same working model**. The
-maker grades its own homework — the exact footgun SLAC's mandatory separate
-`checker` removes. Codex's nearest thing to a reviewer is `approvals_reviewer:
-{user, auto_review, guardian_subagent}`, but that's a *security* review of escalated
-actions, not goal-completion review.
+An earlier version of this mapping described Codex internals from a read of the
+Codex source: a `Goal` struct with `token_budget` and statuses (`Paused`,
+`Blocked`, `BudgetLimited`, …), an `update_goal(status="complete")` tool, a
+hidden continuation prompt, stopping after three blocked turns, `spawn_agent`,
+`approvals_reviewer` and `spawn_agents_on_csv`. None of that is in the official
+documentation. It may be out of date or wrong; treat all of it as unverified.
 
-## Field-by-field lowering
+## The crucial gap
+
+The model doing the work decides when it is done: the maker grades its own
+homework. That is the footgun SLAC's separate `checker` exists to remove. Writing
+the verification into the goal text helps the model ask the right question, but
+no one else asks it.
+
+## Field-by-field lowering (`slac compile --target codex`)
 
 | SLAC field | Lowers to | Notes |
 |---|---|---|
-| `# Goal` + `agents.maker.instructions` | `Goal.objective` | The maker's intent becomes the objective. |
-| `budget.tokens` | `Goal.token_budget` | Direct match — triggers `BudgetLimited`. |
-| `until` | **a separate checker, not `update_goal`** | SLAC forbids the maker self-declaring done. The engine runs `agents.checker` (a second `spawn_agent`) and evaluates `until` from its report. |
-| `agents.maker` | the working model on the thread | — |
-| `agents.checker` | a second agent via `spawn_agent` | **Not native to `/goal`.** SLAC adds it; model can differ via the `model` override. |
-| `context` | gathered and supplied to the thread | `cmd`/`file`/`okf`/`mcp` resolved to text. |
-| `context` (fan-out) | `spawn_agents_on_csv` | When a loop fans out over rows, Codex's CSV job runner (`csv_path`, `instruction`, `max_concurrency`, `max_runtime_seconds`) applies. |
-| `state` | a `log.md` on disk | Codex has a SQLite **memories** pipeline; SLAC prefers a portable on-disk `log.md` so the loop is engine-independent. |
-| `boundaries` | injected as instructions; `ask` ⇒ `approvals_reviewer` | `never` items become hard rules; `ask` items can route through `auto_review`/`guardian_subagent`. |
-| `max_iterations` | a counter in `state` | Codex stops on budget/blocked/complete, not iteration count — SLAC adds the cap. |
-| `schedule` | an automation cadence | — |
-| `isolation: worktree` | manual | No native git-worktree isolation surfaced; sub-agents run in separate threads, not worktrees. |
+| `# Goal` + `agents.maker.instructions` | the start of the `/goal` objective | One line. |
+| `checks` | "run every check yourself and print `SLAC-CHECK <name> exit=<code> timed_out=<true\|false>`" in the objective | **Weakened**: the working model runs them and reports the results; nothing outside the model checks an exit code. |
+| `until` | "Mark this goal complete only when `<until>` holds, verified by the SLAC-CHECK lines of your latest round, where …", with a legend per signal | The working model applies it to its own work. |
+| `agents.checker` | a self-review clause: "review your own work as a separate reviewer would", with the checker's `mode` and instructions | **Lost** as a separate agent. |
+| `context` | "each turn, first refresh your context: run …" | — |
+| `protect` | "Do not modify: …" (the loop file included) | **Lost** as a guarantee: nothing hashes the paths. |
+| `boundaries` | "Never: …", "Ask the user before: …", "Always: …" | Instructions only. |
+| `max_iterations` | "If it is not complete after N turns, stop and summarise." | **Lost**: no documented turn limit; only the model enforces it. |
+| `budget.tokens` | printed beside the objective | **Weakened**: budget-limited goals exist, but how to set one, and its unit, are unverified. |
+| `budget.minutes` | — | **Lost**: no documented time limit. |
+| `stall_after` | — | **Lost**. |
+| terminal states | — | **Lost**: no `done`/`exhausted`/`error`/`blocked`/`stalled`, no exit codes. |
+| `state` | — | **Changed**: the goal is thread state; `log.md` is not written. |
+| `schedule`, `isolation` | — | Not part of a goal (`slac run` does not enforce them either). |
 
-## What the engine must add (because `/goal` doesn't)
+## Keeping the guarantees
 
-1. **Replace self-completion with a checker** — do **not** let the maker call
-   `update_goal(status="complete")` unchecked. Run `agents.checker` and only mark
-   the goal complete when it confirms `until`. This is the single most important
-   difference; it's why a SLAC loop on Codex is safer than a bare `/goal`.
-2. **Portable state** — write `log.md` rather than relying on Codex's internal
-   memories DB, so the same loop runs identically on Claude Code.
-3. **Iteration cap** — honor `max_iterations` in addition to `budget`.
+For engine-run checks, a separate checker, `protect`, hard caps and named
+terminal states, run the loop with `slac run` (the default backend is the Claude
+CLI; a Codex backend is planned). To drive a loop inside Codex by hand, follow
+`integrations/codex/AGENTS.md`: run the checks yourself as commands, keep the
+checker a separate agent, and do not mark the goal complete until `until` holds.

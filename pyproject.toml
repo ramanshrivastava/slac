@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "slac-lang"
-version = "0.0.1"
+version = "0.1.0"
 description = "Structured Language for Agentic Coding — a spec and linter for agentic coding loops."
 readme = "README.md"
-requires-python = ">=3.8"
+requires-python = ">=3.9"
 license = { text = "Apache-2.0" }
 authors = [{ name = "The SLAC Authors" }]
 keywords = ["agents", "agentic", "loops", "okf", "linter", "dsl", "ai"]

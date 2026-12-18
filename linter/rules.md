@@ -5,7 +5,7 @@ named like **Python exceptions**, and split the way Python splits problems:
 
 - **Errors** behave like a raised `Exception` — they **halt**. The loop is *refused,
   not run*. (`SLACSyntaxError`, `MissingFieldError`, `UnknownFieldError`,
-  `TypeError`, `ValueError`)
+  `TypeError`, `ValueError`, `SignalAttributeError`)
 - **Warnings** behave like the `warnings` module — they **notify** but the loop
   still runs. (`*Warning`)
 
@@ -22,13 +22,35 @@ produces an error**:
 
 1. **OKF conformance** → 2. **type check (schema)** → 3. **semantic lint**
 
+## At a glance
+
+| name | kind | fixSafety | when |
+|---|---|---|---|
+| `SLACSyntaxError` | error | needs-human | no/unclosed frontmatter, or YAML that doesn't parse |
+| `MissingFieldError` | error | needs-human | a required field or the `# Goal` section is absent |
+| `UnknownFieldError` | error | safe | a key SLAC doesn't define (typo) |
+| `TypeError` | error | review | a field has the wrong type |
+| `ValueError` | error | review | a value is out of range, not allowed, or a check name collides |
+| `SignalAttributeError` | error | review | `until` reads a field a check (or `checker`) does not define |
+| `NoCheckerWarning` | warning | review | no `agents.checker` |
+| `NoStateWarning` | warning | safe | no `state` |
+| `UnreachableStopWarning` | warning | review | `until` reads a signal nothing produces |
+| `NoBoundaryWarning` | warning | review | no `boundaries.never` |
+| `RunawayWarning` | warning | review | no `max_iterations` and no `budget` |
+| `NoChecksWarning` | warning | needs-human | `until` depends only on model-reported signals |
+| `UnusedCheckerWarning` | warning | review | a checker is declared but `until` never reads it |
+| `NoProtectWarning` | warning | review | `checks` present but no `protect` |
+
 ---
 
 ## Errors (halt the loop)
 
 ### `SLACSyntaxError`  — *like Python's `SyntaxError`*
 The file isn't a well-formed SLAC document at all: no opening `---`, an unclosed
-frontmatter block, or frontmatter that isn't a mapping.
+frontmatter block, frontmatter that isn't a mapping, or YAML that doesn't parse.
+The diagnostic carries the file line. Both YAML parsers (PyYAML and the bundled
+one) refuse the same things; the common one is a plain value containing `': '`
+(`- cmd: echo "TODO: x"`): quote the value.
 `fixSafety: needs-human`.
 
 ### `MissingFieldError`  — *like a missing function argument (`TypeError`)*
@@ -51,7 +73,24 @@ single-key `cmd/file/signal/okf/mcp` mapping.
 ### `ValueError`  — *same name as Python*
 A field has a valid type but a disallowed value: `type` other than `slac.loop`,
 `isolation` not in `{none, worktree}`, a `loop` name that isn't snake_case, a
-`max_iterations` below 1.
+`max_iterations` below 1, a `stall_after` below 2, a check `timeout` below 1, a
+`protect` glob outside the loop's directory. Also:
+
+- a **check name** that collides with a declared `signal:`, an always-available
+  signal (`iteration`, `consecutive_green`, `elapsed_minutes`), the reserved name
+  `checker`, or a Python keyword — `until` could not tell them apart;
+- a check's **`pass`** that isn't a restricted expression over `exit` and
+  `timed_out` (e.g. `exit == 0`, `exit in (0, 1)` is not allowed).
+
+`fixSafety: review`.
+
+### `SignalAttributeError`  — *like Python's `AttributeError`*
+`until` reads a field that an engine-owned name does not define. A check named
+`tests` defines exactly `tests.pass`, `tests.exit` and `tests.timed_out`;
+`checker` defines only `checker.approved`; `iteration`, `consecutive_green` and
+`elapsed_minutes` are numbers with no fields. So `tests.passed`, bare `tests`, or
+`checker.verdict` is an error: it could never have a value. The message suggests
+the nearest real field.
 `fixSafety: review`.
 
 ---
@@ -59,9 +98,9 @@ A field has a valid type but a disallowed value: `type` other than `slac.loop`,
 ## Warnings (loop runs, but it's a footgun)
 
 ### `NoCheckerWarning`
-A `maker` is defined but no `checker`. The maker would grade its own work — exactly
-the weakness we found in Codex `/goal`, where the same model marks its own goal
-`complete`. A separate checker is SLAC's whole reason to exist.
+A `maker` is defined but no `checker`. Nothing but the engine checks (if any)
+verifies the maker's work, and nothing judges what a command can't (scope, intent,
+API stability). A prose `until` can never be met without a checker.
 *Fix:* add `agents.checker`. `fixSafety: review`.
 
 ### `NoStateWarning`
@@ -84,6 +123,30 @@ APIs, delete tests, commit secrets.
 ### `RunawayWarning`
 Neither `max_iterations` nor `budget` is set. The loop can run forever.
 *Fix:* add `max_iterations`, a `budget`, or both. `fixSafety: review`.
+
+### `NoChecksWarning`
+Every fact `until` depends on is reported by a model: an expression `until` reads
+no check (`tests.pass`, ...), or a prose `until` has no `checks` at all. A model
+can be wrong, or simply say what the maker wants to hear. Facts that a command can
+establish (tests pass, the linter is clean, CI is green) should come from a
+command the engine runs itself. Loops written for v0.0.1 get this warning and
+otherwise keep working.
+*Fix:* add `checks:` and read them in `until`. Only you know your project's
+commands. `fixSafety: needs-human`.
+
+### `UnusedCheckerWarning`
+A checker is declared but `until` reads no checker signal and not
+`checker.approved`, so the engine decides `until` from the checks alone and never
+calls the checker. It costs nothing, but it is almost always a mistake.
+*Fix:* add `and checker.approved` (or a declared signal the checker reports), or
+remove the checker. `fixSafety: review`.
+
+### `NoProtectWarning`
+`checks` are declared but `protect` is not. The checks are only as honest as the
+files they run: a maker that edits the tests, the CI config or the linter config
+can turn a check green without doing the work.
+*Fix:* list those paths under `protect:` (the loop file is always protected).
+`fixSafety: review`.
 
 ---
 

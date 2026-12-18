@@ -1,10 +1,14 @@
 # Contributing to SLAC
 
 SLAC is a small language on purpose. Changes should keep it small: the linter is
-**zero-dependency** (stock Python 3.8+), diagnostics read like Python exceptions,
+**zero-dependency** (stock Python 3.9+), diagnostics read like Python exceptions,
 and every bundled example **must lint clean**.
 
-## Core design principle
+## Core design principles
+
+**Facts come from commands.** Anything a command can establish (tests pass, the
+linter is clean, CI is green) is an engine-run `check`, never a value a model
+reports. Engine-owned signals always win over model-reported ones.
 
 The **maker and checker MUST be separate agents.** The checker is the
 type-checker the fuzzy LLM executor took away, moved to runtime — it judges the
@@ -32,11 +36,15 @@ coverage — a bundled parser handles the SLAC subset otherwise).
 
 ```
 src/slac/
-  cli.py             the `slac` command (lint / new / explain)
+  cli.py             the `slac` command (lint / run / new / explain)
+  frontmatter.py     split + parse the frontmatter (PyYAML or bundled: same data)
   linter.py          zero-dependency validator (OKF → schema → semantic)
   slac.schema.json   JSON Schema for the frontmatter (the type-check)
-tests/
-  test_linter.py     stdlib unittest suite
+  until.py           the `until` grammar and three-valued interpreter
+  loop.py            validated file -> the typed Loop the runner executes
+  runner.py          `slac run`
+  checks.py shell.py protect.py state.py backends/
+tests/               stdlib unittest suite (fake backend; no network, no models)
 examples/            worked loops + OKF index — must lint clean
 linter/rules.md      every diagnostic, with rationale
 ```
@@ -46,7 +54,8 @@ linter/rules.md      every diagnostic, with rationale
 ```bash
 make lint            # PYTHONPATH=src python -m slac lint examples/*.slac.md
 make test            # PYTHONPATH=src python -m unittest discover -s tests -v
-make check           # both
+make test-bundled    # the same with SLAC_NO_PYYAML=1 (the bundled YAML parser)
+make check           # lint + both test runs
 ```
 
 Run the CLI straight from a clone with `PYTHONPATH=src python -m slac ...`, or via
@@ -67,7 +76,8 @@ A diagnostic is an error (HALT, named like a Python exception) or a warning
 3. **`src/slac/cli.py`** — add a one-line entry to the `DIAGNOSTICS` map so
    `slac explain <Name>` works and it appears in the full listing.
 4. **`tests/test_linter.py`** — add a test: a minimal loop that triggers the new
-   diagnostic, asserting its name, severity, and `fixSafety`.
+   diagnostic, asserting its name, severity, and `fixSafety`. (A test also checks
+   that every name has a `fixSafety`, an `explain` entry and a `rules.md` heading.)
 
 Keep names self-explanatory — a name like `NoCheckerWarning` *is* the
 explanation. Reuse Python's exception vocabulary (`TypeError` here means what it

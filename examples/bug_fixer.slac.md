@@ -1,7 +1,7 @@
 ---
 type: slac.loop
 loop: bug_fixer
-version: 0.0.1
+version: 0.1.0
 title: Bug Fixer
 description: Reproduce a reported bug, fix it, and lock it down with a regression test.
 tags: [bugs, quality]
@@ -9,9 +9,21 @@ timestamp: 2026-06-18T00:00:00Z
 
 context:
   - okf: ./reports/bug-1234.md   # the bug report as an OKF concept
-  - cmd: pytest -x -q
-  - signal: repro                 # fills repro.fails (does the bug still reproduce?)
-  - signal: tests                 # fills tests.passed, tests.total
+  - cmd: git diff --stat
+  - signal: regression           # the checker fills regression.fails_without_fix
+
+checks:
+  repro:
+    cmd: python3 reports/repro_1234.py   # exits 0 once the bug no longer reproduces
+    timeout: 120
+  tests:
+    cmd: pytest -q
+    timeout: 900
+
+# The maker must ADD a regression test, so tests/ stays writable; what it may not
+# touch is the repro script and anything that could switch tests off.
+protect: ["reports/**", "**/conftest.py", "pytest.ini", "pyproject.toml"]
+stall_after: 3
 
 agents:
   maker:
@@ -23,10 +35,11 @@ agents:
     model: opus
     mode: refute
     instructions: |
-      Verify the regression test actually fails on the pre-fix code and passes now,
-      and that the original repro no longer triggers. Reject if the test is trivial.
+      The engine has confirmed the repro script and the suite pass. Verify the new
+      regression test is meaningful: stash the fix (`git stash push -- src`), run
+      the test and see it fail, then restore the fix. Reject a trivial test.
 
-until: not repro.fails and tests.passed == tests.total
+until: repro.pass and tests.pass and regression.fails_without_fix
 
 state: ./log.md
 
@@ -45,14 +58,16 @@ budget:
 # Goal
 
 Fix the bug described in `reports/bug-1234.md` and prove it stays fixed with a
-regression test. Done only when the bug no longer reproduces and the suite is green.
+regression test. Done only when the bug no longer reproduces, the suite is green,
+and the regression test fails without the fix.
 
 ## Evaluation
 
-The `checker` must confirm the regression test is meaningful: it should fail on the
-original code and pass on the fixed code. A fix without a failing-then-passing test
-does not count as done.
+Two facts come from the engine: `reports/repro_1234.py` exits 0, and `pytest`
+passes. One judgment comes from the checker: the regression test fails on the
+original code. The checker is called only once both commands pass.
 
 ## Boundaries
 
-Never paper over the failure by skipping the test — that defeats the loop's purpose.
+Never paper over the failure by skipping the test. The repro script and the
+pytest configuration are protected, so the bug can't be "fixed" by editing them.
