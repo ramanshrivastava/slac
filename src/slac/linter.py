@@ -34,7 +34,7 @@ from .checks import CHECK_FIELDS, pass_expression_error
 from .frontmatter import (  # noqa: F401  (split/parse are re-exported)
     SlacSyntax, active_parser, parse_frontmatter, split_frontmatter,
 )
-from .loop import ALWAYS_SIGNALS as _ALWAYS, CHECKER_ROOT
+from .ir import ALWAYS_SIGNALS as _ALWAYS, CHECKER_ROOT
 from .protect import pattern_error
 
 SCHEMA_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -429,6 +429,35 @@ def _attribute_problem(root, attrs, check_names):
 def load_schema():
     with open(SCHEMA_PATH, "r", encoding="utf-8") as f:
         return json.load(f)
+
+
+EXIT_REFUSED = 2  # `slac run` / `slac compile`: the loop does not lint clean
+
+
+def preflight(path, out, verb, warn=None):
+    """The gate before `slac run` and `slac compile`: refuse a loop with errors.
+
+    Returns (text, None) when the loop may proceed (warnings are passed to
+    `warn`, default `out`), else (None, EXIT_REFUSED) after saying why.
+    """
+    warn = warn or out
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except OSError as e:
+        out("cannot read %s: %s" % (path, e))
+        return None, EXIT_REFUSED
+    diags = lint_text(text, load_schema())
+    errors = [d for d in diags if d.severity == "error"]
+    if errors:
+        out("Refusing to %s %s — %d error(s). Fix them first (`slac lint %s`):"
+            % (verb, path, len(errors), path))
+        for d in errors:
+            out("  %s: %s" % (d.name, d.message))
+        return None, EXIT_REFUSED
+    for d in diags:
+        warn("warning: %s: %s" % (d.name, d.message))
+    return text, None
 
 
 def run(files, as_json=False, strict=False):

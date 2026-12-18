@@ -1,21 +1,20 @@
-"""The `slac run` engine — execute a validated loop, one iteration at a time.
+"""The `slac run` engine — interpret a loop's Plan, one iteration at a time.
 
-Per iteration:
+`run()` refuses a loop that doesn't lint clean (exit 2), lowers it to a Plan
+(ir.py) and interprets the plan. It never reads frontmatter. Each step of an
+iteration is one method, dispatched by the step's id, in the plan's order:
 
-    fetch context
-    snapshot protected paths -> maker -> compare   changed? protect.on_tamper()
-    run checks                                     engine-owned facts, no model
-    evaluate `until` with checker signals UNKNOWN  decided? the checker is NOT called
-    else re-fetch context; run the checker with the check results + fresh context
-    evaluate `until`, update the streak, append log.md, test the terminal states
+    context  EXECUTE   fetch context
+    maker    GENERATE  snapshot protected paths -> maker -> compare
+                       changed? protect.on_tamper()
+    checks   EXECUTE   run checks: engine-owned facts, no model; then evaluate
+                       `until` with checker signals UNKNOWN
+    checker  DECIDE    decided? NOT called. Else re-fetch context and run the
+                       checker with the check results + fresh context
 
-Every run ends in exactly one terminal state (TERMINAL_STATES), printed on the
-last line and written to the log marker. Loops that don't lint clean are
-refused (exit 2); an unavailable engine is exit 3.
-
-The executor (`_Run`) works from a `Loop` (loop.py) and never reads
-frontmatter; each step is one method, so a different front end (e.g. a typed
-plan) can drive the same steps.
+then evaluate `until`, update the streak, append log.md and test the terminal
+states. Every run ends in exactly one terminal state (TERMINAL_STATES), printed
+on the last line and written to the log marker. An unavailable engine is exit 3.
 """
 
 import datetime
@@ -25,23 +24,22 @@ import os
 import time
 import uuid
 
+from . import analysis
 from . import checks as checks_mod
-from . import loop as loop_mod
+from . import ir
 from . import protect
 from . import state as state_mod
 from . import until as until_mod
 from .backends import get_backend
 from .evaluator import signal_skeleton
-from .linter import lint_text, load_schema
+from .linter import EXIT_REFUSED, preflight
 from .shell import run_shell
 
-TERMINAL_STATES = {"done": 0, "exhausted": 1, "error": 4, "blocked": 5, "stalled": 6}
-EXIT_REFUSED = 2      # the loop does not lint clean
+TERMINAL_STATES = ir.TERMINAL_STATES
 EXIT_UNAVAILABLE = 3  # an engine is unknown or not installed
 
 _MAX_CTX = 4000
 _CTX_TIMEOUT = 120
-_DEFAULT_MAX_ITER = 20  # when a loop declares no cap at all
 _BIG = 10 ** 9  # streak sentinel: evaluates `until` with its streak clause neutralised
 UNKNOWN = until_mod.UNKNOWN
 
@@ -149,20 +147,20 @@ def _memory_text(memory):
     return "\n## Prior attempts (your memory — recent log.md)\n" + memory
 
 
-def _checks_brief(loop):
-    if not loop.checks:
+def _checks_brief(plan):
+    if not plan.checks:
         return ""
     rows = ["\n## How your work is checked",
             "After your turn the engine runs these commands itself. Their exit codes, "
             "not your report, decide whether the loop is done:"]
-    for c in loop.checks:
+    for c in plan.checks:
         rows.append("  - %s: `%s` (passes when %s)" % (c.name, c.cmd, c.pass_expr))
     return "\n".join(rows)
 
 
-def _protect_text(loop):
+def _protect_text(plan):
     rows = ["\n## Protected paths (do NOT modify; a change is treated as tampering)"]
-    rows += ["  - %s" % p for p in loop.protect + [loop.loop_file]]
+    rows += ["  - %s" % p for p in plan.protected]
     return "\n".join(rows)
 
 
@@ -178,45 +176,46 @@ def _results_text(results):
     return "\n".join(rows)
 
 
-def _maker_prompt(loop, context_text, memory):
+def _maker_prompt(plan, context_text, memory):
     return "\n".join([
-        loop.goal,
+        plan.goal,
         "\n## Your role: MAKER",
-        loop.maker.instructions.strip(),
+        plan.maker.instructions.strip(),
         _memory_text(memory),
         "\n## Context (fetched this iteration)",
         context_text or "_(none)_",
-        _checks_brief(loop),
-        _protect_text(loop),
-        _boundaries_text(loop.boundaries),
+        _checks_brief(plan),
+        _protect_text(plan),
+        _boundaries_text(plan.boundaries),
     ]).strip()
 
 
-def _checker_prompt(loop, maker_text, results, context_text):
-    paths = loop.model_paths
+def _checker_prompt(plan, maker_text, results, context_text):
+    checker = plan.checker
+    paths = checker.reports
     example = json.dumps({"signals": signal_skeleton(paths), "done": True,
                           "verdict": "one line"}, indent=2)
-    if loop.is_expression:
-        stop = ["\n## Stop condition (`until`)", "`%s`" % loop.until,
+    if plan.until.form == "expression":
+        stop = ["\n## Stop condition (`until`)", "`%s`" % plan.until.source,
                 "The engine fills in the check results, `checker.approved` (your "
                 "`done`), and %s; values you report for them are ignored."
-                % ", ".join(loop_mod.ALWAYS_SIGNALS)]
+                % ", ".join(ir.ALWAYS_SIGNALS)]
     else:
-        stop = ["\n## Stop condition (judge this)", loop.until]
+        stop = ["\n## Stop condition (judge this)", plan.until.source]
     return "\n".join([
-        loop.goal,
+        plan.goal,
         "\n## Your role: CHECKER",
         "Independently verify whether the goal is met. Do NOT trust the maker. "
         "Do not modify any files.",
-        _MODE_TEXT.get(loop.checker.mode, _MODE_TEXT["refute"]),
-        loop.checker.instructions.strip(),
+        _MODE_TEXT.get(checker.mode, _MODE_TEXT["refute"]),
+        checker.instructions.strip(),
     ] + stop + [
         "\n## What the maker just did",
         maker_text or "_(no output)_",
         _results_text(results),
         "\n## Context (fetched again, after the maker's turn)",
         context_text or "_(none)_",
-        _boundaries_text(loop.boundaries),
+        _boundaries_text(plan.boundaries),
         "\n## Required output",
         "Report these exact signal paths: %s" % (", ".join(paths) or "(none; just set done)"),
         "End your reply with ONE fenced json block of EXACTLY this shape "
@@ -243,49 +242,33 @@ def run(path, maker_engine=None, checker_engine=None, max_iter=None,
     Engines: an explicit `maker_engine`/`checker_engine` wins, then the loop's
     `agents.<role>.engine`, then the default (the checker defaults to the
     maker's engine). `maker_backend`/`checker_backend` inject Backend instances
-    directly (tests use a fake one).
+    directly (tests use a fake one). `max_iter` (even 0) replaces the plan's
+    iteration cap.
     """
-    try:
-        with open(path, encoding="utf-8") as f:
-            text = f.read()
-    except OSError as e:
-        out("cannot read %s: %s" % (path, e))
-        return EXIT_REFUSED
-
     # Pre-flight: refuse to run an invalid loop (the "don't fall flat" gate).
-    diags = lint_text(text, load_schema())
-    errors = [d for d in diags if d.severity == "error"]
-    if errors:
-        out("Refusing to run %s — %d error(s). Fix them first (`slac lint %s`):"
-            % (path, len(errors), path))
-        for d in errors:
-            out("  %s: %s" % (d.name, d.message))
-        return EXIT_REFUSED
-    for d in diags:
-        out("warning: %s: %s" % (d.name, d.message))
+    text, code = preflight(path, out, "run")
+    if text is None:
+        return code
 
-    loop = loop_mod.load(path, text)
-    for note in loop.notes:
+    plan = ir.lower(path, text)
+    for note in plan.notes:
         out("note: %s" % note)
-    # Honor an explicit --max-iter (even 0); else the loop's value; else a backstop.
-    if max_iter is None:
-        max_iter = loop.max_iterations
-    if max_iter is None and loop.budget_minutes is None and loop.budget_tokens is None:
-        max_iter = _DEFAULT_MAX_ITER
+    if max_iter is not None:
+        plan = ir.with_max_iterations(plan, max_iter)
 
-    maker_name = maker_engine or loop.maker.engine or loop_mod.DEFAULT_ENGINE
+    maker_name = maker_engine or plan.maker.engine or ir.DEFAULT_ENGINE
     checker_name = None
-    if loop.checker is not None:
-        checker_name = checker_engine or loop.checker.engine or maker_name
+    if plan.checker is not None:
+        checker_name = checker_engine or plan.checker.engine or maker_name
 
     if dry_run:
-        _print_plan(out, loop, maker_name, checker_name, max_iter)
+        _print_plan(out, plan, maker_name, checker_name)
         return 0
 
     try:
         maker_be = maker_backend or get_backend(maker_name)
         checker_be = None
-        if loop.checker is not None:
+        if plan.checker is not None:
             checker_be = checker_backend or get_backend(checker_name)
     except KeyError as e:
         out(str(e.args[0]) if e.args else str(e))
@@ -295,21 +278,32 @@ def run(path, maker_engine=None, checker_engine=None, max_iter=None,
             out("Cannot run: %s engine unavailable — %s" % (role, be.describe()))
             return EXIT_UNAVAILABLE
 
-    state = _Run(loop, maker_be, checker_be, maker_name, checker_name, max_iter,
+    state = _Run(plan, maker_be, checker_be, maker_name, checker_name,
                  permission_mode, out).execute()
     return TERMINAL_STATES[state]
 
 
 # --------------------------------------------------------------------------- #
-# The executor
+# The interpreter
 # --------------------------------------------------------------------------- #
+class _Iteration:
+    """What the steps of one iteration hand to each other."""
+
+    def __init__(self, n, until_source):
+        self.record = {"iteration": n, "until": until_source}
+        self.context_text = ""
+        self.maker_text = ""
+        self.results = {}
+        self.signals = {}
+        self.decision = (UNKNOWN, UNKNOWN, 0)  # (core, met, streak), see _decide
+
+
 class _Run:
-    def __init__(self, loop, maker_be, checker_be, maker_name, checker_name,
-                 max_iter, permission_mode, out):
-        self.loop = loop
+    def __init__(self, plan, maker_be, checker_be, maker_name, checker_name,
+                 permission_mode, out):
+        self.plan = plan
         self.maker_be, self.checker_be = maker_be, checker_be
         self.maker_name, self.checker_name = maker_name, checker_name
-        self.max_iter = max_iter
         self.permission_mode = permission_mode
         self.out = out
         self.calls = {"maker": 0, "checker": 0, "skipped": 0}
@@ -320,118 +314,130 @@ class _Run:
         self.streak = 0
 
     def execute(self):
-        lp = self.loop
-        st = state_mod.load_state(lp.state_path)
+        plan = self.plan
+        st = state_mod.load_state(plan.state_path)
         self.iteration, self.streak = st["iterations"], st["consecutive_green"]
         run_id = "%s-%s" % (datetime.datetime.now().strftime("%Y%m%dT%H%M%S"),
                             uuid.uuid4().hex[:6])
-        state_mod.init_log(lp.state_path, lp.name, run_id)
+        state_mod.init_log(plan.state_path, plan.loop, run_id)
         while True:
             cap = self._cap_reached()
             if cap:  # only before the first iteration; later ones end in _close
                 if self.iteration:
                     cap += " (iterations are counted across runs in %s; delete it to " \
-                           "start over)" % os.path.basename(lp.state_path)
+                           "start over)" % os.path.basename(plan.state_path)
                 return self._end("exhausted", cap, completed=self.iteration)
             self.iteration += 1
             state = self._iterate()
             if state:
                 return state
 
-    # -- one iteration -------------------------------------------------------- #
+    # -- one iteration: walk the plan's steps ------------------------------- #
     def _iterate(self):
-        lp, n, out = self.loop, self.iteration, self.out
-        out("\n=== Iteration %d ===" % n)
-        record = {"iteration": n, "until": lp.until}
+        self.out("\n=== Iteration %d ===" % self.iteration)
+        it = _Iteration(self.iteration, self.plan.until.source)
+        for step in self.plan.steps:
+            state = getattr(self, "_step_" + step.id)(step, it)
+            if state:
+                return state
+        return self._conclude(it)
 
-        context_text, _ = fetch_context(lp.context, lp.cwd)
+    def _step_context(self, step, it):  # EXECUTE
+        it.context_text, _ = fetch_context(step.sources, self.plan.cwd)
+
+    def _step_maker(self, step, it):  # GENERATE
+        plan, n, out = self.plan, self.iteration, self.out
         before = self._snapshot()
         out("running maker (%s)…" % self.maker_name)
-        mres = self._call(self.maker_be, lp.maker,
-                          _maker_prompt(lp, context_text, _read_memory(lp.state_path)))
+        mres = self._call(self.maker_be, step,
+                          _maker_prompt(plan, it.context_text, _read_memory(plan.state_path)))
         if not mres.ok:
             return self._end("error", "maker failed: %s" % mres.error, completed=n - 1)
         out("  maker: %s" % _oneline(mres.text))
-        record["maker"] = mres.text
+        it.maker_text = it.record["maker"] = mres.text
 
         tampered = protect.changed(before, self._snapshot())
         if tampered:
-            record["tampered"] = tampered
+            it.record["tampered"] = tampered
             out("  ! protected path(s) changed: %s" % ", ".join(tampered))
             if protect.on_tamper(tampered, n) == "stop":
                 self.streak = 0
                 signals = self._base_signals({})
-                record.update(signals=signals, met=False, consecutive_green=0,
-                              reason="the maker changed protected paths",
-                              elapsed_minutes=signals["elapsed_minutes"])
-                return self._close(record, "blocked", "the maker changed protected "
+                it.record.update(signals=signals, met=False, consecutive_green=0,
+                                 reason="the maker changed protected paths",
+                                 elapsed_minutes=signals["elapsed_minutes"])
+                return self._close(it.record, "blocked", "the maker changed protected "
                                    "path(s): %s" % ", ".join(tampered))
+        return None
 
-        results = self._run_checks()
-        signals = self._base_signals(results)
-        core, met, streak = self._decide(signals)
+    def _step_checks(self, step, it):  # EXECUTE
+        it.results = checks_mod.run_checks(step.checks, self.plan.cwd)
+        for r in it.results.values():
+            self.out("  check %s: %s" % (r.name, r.summary()))
+        it.signals = self._base_signals(it.results)
+        it.decision = self._decide(it.signals)
+        it.record.update(checker="", checker_skipped=False, discarded=[])
 
-        record.update(checker="", checker_skipped=False, discarded=[])
-        if lp.checker is not None and (core is UNKNOWN or met is UNKNOWN):
-            outcome = self._run_checker(mres.text, results, signals, record)
-            if outcome:
-                return outcome
-            core, met, streak = self._decide(signals)
-        elif lp.checker is not None:
+    def _step_checker(self, step, it):  # DECIDE
+        core, met, _ = it.decision
+        if core is not UNKNOWN and met is not UNKNOWN:
             self.calls["skipped"] += 1
-            record["checker_skipped"] = True
-            out("  checker: not called (the checks already decided `until`)")
+            it.record["checker_skipped"] = True
+            self.out("  checker: not called (the checks already decided `until`)")
+            return None
+        outcome = self._run_checker(step, it)
+        if outcome:
+            return outcome
+        it.decision = self._decide(it.signals)
+        return None
 
+    def _conclude(self, it):
+        _, met, streak = it.decision
         self.streak = streak
-        signals["consecutive_green"] = streak
-        reason = self._reason(met, signals)
-        out("  → %s (%s)" % ("DONE" if met is True else "not yet", reason))
-        record.update(signals=signals, met=met is True, reason=reason,
-                      consecutive_green=streak, elapsed_minutes=signals["elapsed_minutes"],
-                      checks={k: dict(r.signals(), output=r.output)
-                              for k, r in results.items()})
-        state, detail = self._next_state(met, results)
-        return self._close(record, state, detail)
+        it.signals["consecutive_green"] = streak
+        reason = self._reason(met, it.signals)
+        self.out("  → %s (%s)" % ("DONE" if met is True else "not yet", reason))
+        it.record.update(signals=it.signals, met=met is True, reason=reason,
+                         consecutive_green=streak,
+                         elapsed_minutes=it.signals["elapsed_minutes"],
+                         checks={k: dict(r.signals(), output=r.output)
+                                 for k, r in it.results.items()})
+        state, detail = self._next_state(met, it.results)
+        return self._close(it.record, state, detail)
 
-    # -- steps -------------------------------------------------------------- #
+    # -- helpers ------------------------------------------------------------ #
     def _snapshot(self):
-        return protect.snapshot(self.loop.protect, self.loop.cwd, [self.loop.loop_file])
+        return protect.snapshot(self.plan.protect, self.plan.cwd, [self.plan.loop_file])
 
-    def _call(self, backend, agent, prompt):
-        self.calls[agent.role] += 1
-        res = backend.run_agent(agent.role, prompt, model=agent.model,
+    def _call(self, backend, step, prompt):
+        self.calls[step.id] += 1
+        res = backend.run_agent(step.id, prompt, model=step.model,
                                 permission_mode=self.permission_mode)
         self.tokens += res.tokens or 0
         return res
 
-    def _run_checks(self):
-        results = checks_mod.run_checks(self.loop.checks, self.loop.cwd)
-        for r in results.values():
-            self.out("  check %s: %s" % (r.name, r.summary()))
-        return results
-
-    def _run_checker(self, maker_text, results, signals, record):
-        """Call the checker and merge what it reports into `signals` (in place).
+    def _run_checker(self, step, it):
+        """Call the checker and merge what it reports into `it.signals`.
 
         Engine-owned names always win: a reported value for a check, `checker`
         or an always-available signal is discarded. Returns a terminal state if
         the call failed, else None.
         """
-        lp = self.loop
-        fresh, _ = fetch_context(lp.context, lp.cwd)
-        self.out("running checker (%s, mode %s)…" % (self.checker_name, lp.checker.mode))
-        cres = self._call(self.checker_be, lp.checker,
-                          _checker_prompt(lp, maker_text, results, fresh))
+        plan = self.plan
+        fresh, _ = fetch_context(plan.context, plan.cwd)
+        self.out("running checker (%s, mode %s)…" % (self.checker_name, step.mode))
+        cres = self._call(self.checker_be, step,
+                          _checker_prompt(plan, it.maker_text, it.results, fresh))
         if not cres.ok:
             return self._end("error", "checker failed: %s" % cres.error,
                              completed=self.iteration - 1)
         self.out("  checker: %s" % _oneline(cres.verdict or cres.text))
-        reported = cres.signals
-        discarded = sorted(k for k in reported if k in lp.engine_roots)
-        signals.update({k: v for k, v in reported.items() if k not in lp.engine_roots})
-        signals[loop_mod.CHECKER_ROOT] = (
+        reported, roots = cres.signals, plan.engine_roots
+        discarded = sorted(k for k in reported if k in roots)
+        it.signals.update({k: v for k, v in reported.items() if k not in roots})
+        it.signals[ir.CHECKER_ROOT] = (
             {"approved": cres.done} if isinstance(cres.done, bool) else {})
-        record.update(checker=cres.text, discarded=discarded)
+        it.record.update(checker=cres.text, discarded=discarded)
         if discarded:
             self.out("  ignored checker values for engine-owned signals: %s"
                      % ", ".join(discarded))
@@ -449,7 +455,7 @@ class _Run:
         core: `until` with its streak clause neutralised (does this iteration
         count as green?). met: `until` with the streak this iteration produces.
         """
-        tree = self.loop.condition
+        tree = self.plan.until.condition
         core = until_mod.evaluate(tree, dict(signals, consecutive_green=_BIG))
         streak = self.streak + 1 if core is True else 0
         met = until_mod.evaluate(tree, dict(signals, consecutive_green=streak))
@@ -460,7 +466,7 @@ class _Run:
             return "until met"
         if met is False:
             return "until not met"
-        missing = until_mod.unresolved(self.loop.condition, signals)
+        missing = until_mod.unresolved(self.plan.until.condition, signals)
         if missing:
             return "until not met: waiting on signal %s" % ", ".join(missing)
         return "until not met: waiting on signal (a reported value has the wrong type)"
@@ -470,14 +476,15 @@ class _Run:
             return "done", "`until` met at iteration %d" % self.iteration
         if self._stalled(results):
             return "stalled", ("the check results were identical for %d iterations "
-                               "in a row and `until` is not met" % self.loop.stall_after)
+                               "in a row and `until` is not met"
+                               % self.plan.caps.stall_after)
         cap = self._cap_reached()
         if cap:
             return "exhausted", cap
         return "continue", None
 
     def _stalled(self, results):
-        n = self.loop.stall_after
+        n = self.plan.caps.stall_after
         if not n or not results:
             return False  # nothing the engine measured to compare
         self.history.append(json.dumps(checks_mod.check_signals(results), sort_keys=True))
@@ -485,13 +492,13 @@ class _Run:
         return len(last) == n and len(set(last)) == 1
 
     def _cap_reached(self):
-        lp = self.loop
-        if self.max_iter is not None and self.iteration >= self.max_iter:
-            return "max_iterations=%s reached" % self.max_iter
-        if lp.budget_minutes is not None and self._elapsed() >= lp.budget_minutes:
-            return "budget minutes=%s reached" % lp.budget_minutes
-        if lp.budget_tokens is not None and self.tokens >= lp.budget_tokens:
-            return "budget tokens=%s reached (used %d)" % (lp.budget_tokens, self.tokens)
+        caps = self.plan.caps
+        if caps.max_iterations is not None and self.iteration >= caps.max_iterations:
+            return "max_iterations=%s reached" % caps.max_iterations
+        if caps.budget_minutes is not None and self._elapsed() >= caps.budget_minutes:
+            return "budget minutes=%s reached" % caps.budget_minutes
+        if caps.budget_tokens is not None and self.tokens >= caps.budget_tokens:
+            return "budget tokens=%s reached (used %d)" % (caps.budget_tokens, self.tokens)
         return None
 
     def _elapsed(self):
@@ -501,14 +508,14 @@ class _Run:
     def _close(self, record, state, detail):
         """Write the iteration to log.md; finish the run if `state` is terminal."""
         record["stop_reason"] = state
-        state_mod.append_iteration(self.loop.state_path, record)
+        state_mod.append_iteration(self.plan.state_path, record)
         if state == "continue":
             return None
         return self._finish(state, detail)
 
     def _end(self, state, detail, completed):
         """Finish a run that stopped outside an iteration record."""
-        state_mod.append_terminal(self.loop.state_path, {
+        state_mod.append_terminal(self.plan.state_path, {
             "state": state, "detail": detail, "iteration": completed,
             "consecutive_green": self.streak,
         })
@@ -519,61 +526,62 @@ class _Run:
         self.out("\n%s %s (exit %d) — %s" % (mark, state, TERMINAL_STATES[state], detail))
         self.out("  model calls: maker %d, checker %d (%d skipped: decided by the "
                  "checks). log: %s" % (self.calls["maker"], self.calls["checker"],
-                                       self.calls["skipped"], self.loop.state_path))
+                                       self.calls["skipped"], self.plan.state_path))
         return state
 
 
 # --------------------------------------------------------------------------- #
 # Dry run
 # --------------------------------------------------------------------------- #
-def _print_plan(out, loop, maker_name, checker_name, max_iter):
-    check_names = {c.name for c in loop.checks}
-    from_checks, from_models, counters = set(), set(), set()
-    for root, attrs in until_mod.references(loop.condition):
-        path = ".".join((root,) + attrs)
-        if root in check_names:
-            from_checks.add(path)
-        elif root in loop_mod.ALWAYS_SIGNALS:
-            counters.add(path)
-        else:
-            from_models.add(path)
-    from_checks, from_models, counters = (sorted(from_checks), sorted(from_models),
-                                          sorted(counters))
-
-    out("Loop:    %s" % loop.name)
-    out("Until:   %s" % loop.until)
-    out("         %s" % ("(expression, evaluated by the engine)" if loop.is_expression
-                         else "(prose: every check must pass, then the checker judges it)"))
-    out("Maker:   %s%s" % (maker_name, " (%s)" % loop.maker.model if loop.maker.model else ""))
-    if loop.checker is None:
+def _print_plan(out, plan, maker_name, checker_name):
+    caps = plan.caps
+    out("Loop:    %s  (plan %s)" % (plan.loop, plan.schema))
+    out("Until:   %s" % plan.until.source)
+    out("         %s" % ("(expression, evaluated by the engine)"
+                         if plan.until.form == "expression" else
+                         "(prose: every check must pass, then the checker judges it)"))
+    out("Maker:   %s%s" % (maker_name, " (%s)" % plan.maker.model if plan.maker.model else ""))
+    if plan.checker is None:
         out("Checker: (none — nothing but the checks verifies the maker)")
     else:
         out("Checker: %s (%s, mode %s), called only when the checks leave `until` open"
-            % (checker_name, loop.checker.model, loop.checker.mode))
-    if loop.checks:
+            % (checker_name, plan.checker.model, plan.checker.mode))
+    out("Steps (each iteration):")
+    for k, step in enumerate(plan.steps, 1):
+        out("  %d. %-8s %-8s %s" % (k, step.kind, step.id, _step_text(step)))
+    if plan.checks:
         out("Checks (run by the engine after the maker, no model):")
-        for c in loop.checks:
+        for c in plan.checks:
             out("  - %s: `%s`  pass: %s  timeout: %ss" % (c.name, c.cmd, c.pass_expr, c.timeout))
     else:
         out("Checks:  (none — every fact `until` reads comes from a model)")
-    out("Signals: from checks: %s" % (", ".join(from_checks) or "(none)"))
-    out("         from the checker model: %s" % (", ".join(from_models) or "(none)"))
-    if counters:
-        out("         engine counters: %s" % ", ".join(counters))
-    out("Protect: %s" % ", ".join(loop.protect + ["%s (always)" % loop.loop_file]))
-    out("Stall:   %s" % ("after %d identical check results" % loop.stall_after
-                         if loop.stall_after else "(off)"))
-    budget = ", ".join("%s=%s" % (k, v) for k, v in (("tokens", loop.budget_tokens),
-                                                    ("minutes", loop.budget_minutes)) if v)
-    out("Caps:    max_iterations=%s%s" % (max_iter, ", budget: %s" % budget if budget else ""))
+    for line in analysis.summary_lines(plan, analysis.analyze(plan)):
+        out(line)
+    out("Protect: %s" % ", ".join(plan.protect + ["%s (always)" % plan.loop_file]))
+    out("Stall:   %s" % ("after %d identical check results" % caps.stall_after
+                         if caps.stall_after else "(off)"))
+    budget = ", ".join("%s=%s" % (k, v) for k, v in (("tokens", caps.budget_tokens),
+                                                    ("minutes", caps.budget_minutes)) if v)
+    out("Caps:    max_iterations=%s%s%s" % (
+        caps.max_iterations, " (default: the loop declares no cap)" if caps.backstop else "",
+        ", budget: %s" % budget if budget else ""))
     out("Context sources:")
-    for it in loop.context:
-        if isinstance(it, str):
-            it = {"cmd": it}
-        kind = next(iter(it)) if isinstance(it, dict) and it else "?"
-        out("  - %s: %s" % (kind, it.get(kind) if isinstance(it, dict) else it))
-    out("Ends in: %s" % " | ".join("%s (%d)" % kv for kv in TERMINAL_STATES.items()))
+    for it in plan.context:
+        kind = next(iter(it)) if it else "?"
+        out("  - %s: %s" % (kind, it.get(kind)))
+    out("Ends in: %s" % " | ".join("%s (%d)" % kv for kv in plan.terminal_states.items()))
     out("\n(dry run — nothing executed)")
+
+
+def _step_text(step):
+    if step.id == "context":
+        return "%d source(s); no model" % len(step.sources)
+    if step.id == "maker":
+        return "the maker; protected paths hashed before and after"
+    if step.id == "checks":
+        return "%s; no model" % (", ".join(c.name for c in step.checks) or "(no checks)")
+    return "the checker, only if `until` is still open; reports %s" % (
+        ", ".join(step.reports + ["%s.approved" % ir.CHECKER_ROOT]))
 
 
 __all__ = ["run", "fetch_context", "TERMINAL_STATES", "EXIT_REFUSED", "EXIT_UNAVAILABLE"]

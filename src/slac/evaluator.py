@@ -6,7 +6,7 @@ interpreter. There is no `eval()`.
 """
 
 from . import until as until_mod
-from .loop import ALWAYS_SIGNALS
+from .ir import ALWAYS_SIGNALS
 
 
 class UntilError(Exception):

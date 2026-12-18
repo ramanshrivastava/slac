@@ -221,6 +221,11 @@ def _compare(op, a, b):
     return a >= b
 
 
+# Public names for the static analysis (analysis.py), which reuses these rules.
+compare = _compare
+kind_of = _kind
+
+
 def unresolved(tree, signals):
     """Dotted paths whose value is missing (UNKNOWN), for "waiting on" messages."""
     out = []

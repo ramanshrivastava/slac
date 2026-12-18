@@ -10,6 +10,8 @@ A check named `n` gives `until` three engine-owned signals:
 same three-valued interpreter as `until`; anything but a definite True fails.
 """
 
+from dataclasses import dataclass
+
 from . import until as until_mod
 from .shell import run_shell, tail
 
@@ -20,20 +22,32 @@ PASS_NAMES = ("exit", "timed_out")
 OUTPUT_TAIL = 1500  # characters of output kept per check (log.md, checker prompt)
 
 
+@dataclass
 class CheckSpec:
-    """One declared check, from the `checks:` mapping."""
+    """One declared check, from the `checks:` mapping (a field of the Plan)."""
 
-    def __init__(self, name, cmd, pass_expr=DEFAULT_PASS, timeout=DEFAULT_TIMEOUT):
-        self.name = name
-        self.cmd = cmd
-        self.pass_expr = pass_expr
-        self.timeout = timeout
-        self.pass_tree = until_mod.parse(pass_expr)
+    name: str
+    cmd: str
+    pass_expr: str = DEFAULT_PASS
+    timeout: int = DEFAULT_TIMEOUT
+
+    def __post_init__(self):
+        # Derived, not a field: rebuilt from `pass_expr`, never serialised.
+        self.pass_tree = until_mod.parse(self.pass_expr)
 
     @classmethod
     def from_frontmatter(cls, name, spec):
         return cls(name, spec["cmd"], spec.get("pass") or DEFAULT_PASS,
                    spec.get("timeout") or DEFAULT_TIMEOUT)
+
+    def to_dict(self):
+        return {"name": self.name, "cmd": self.cmd, "pass": self.pass_expr,
+                "timeout": self.timeout}
+
+    @classmethod
+    def from_dict(cls, d):
+        return cls(d["name"], d["cmd"], d.get("pass") or DEFAULT_PASS,
+                   d.get("timeout") or DEFAULT_TIMEOUT)
 
 
 class CheckResult:
