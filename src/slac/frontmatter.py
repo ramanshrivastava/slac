@@ -91,7 +91,7 @@ def parse_frontmatter(fm_text, parser=None):
     try:
         return normalise(data)
     except RecursionError:
-        raise SlacSyntax("frontmatter contains a recursive alias", line=1)
+        raise SlacSyntax("frontmatter contains a recursive alias", line=1) from None
 
 
 def normalise(value):
@@ -160,7 +160,7 @@ def _pyyaml_parse(fm_text):
         if problem in _HINTS:
             problem += _HINTS[problem]
         raise SlacSyntax("frontmatter is not valid YAML: %s" % problem,
-                         line=mark.line + 1 if mark is not None else 1)
+                         line=mark.line + 1 if mark is not None else 1) from None
 
 
 # --------------------------------------------------------------------------- #
