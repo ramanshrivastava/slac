@@ -103,7 +103,7 @@ See [SPEC.md](./SPEC.md) for the full language.
 
 ## Install
 
-The linter is **zero-dependency** — stock Python 3.8+. (`pyyaml` is used
+The linter is **zero-dependency** — stock Python 3.9+. (`pyyaml` is used
 automatically if present for maximal YAML coverage; otherwise a bundled parser
 handles the SLAC subset.)
 

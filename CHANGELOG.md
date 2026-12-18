@@ -41,6 +41,7 @@ Facts come from commands, not from a model's report; and fewer model calls.
   maker → checks → checker → `until` → `log.md` → caps. The default `claude_cli`
   backend shells out to the user's logged-in `claude` CLI (no API key, no metered
   billing); `--dry-run` shows the plan without spawning anything.
+- Minimum Python is now **3.9** (3.8 was claimed but never tested).
 - The checker is told the exact dotted signal paths `until` needs (with a nested
   JSON skeleton), so structured conditions like `answer.value == 42` resolve.
 - **A typed plan (`slac.plan/1`).** A linted loop lowers to one plan

@@ -1,7 +1,7 @@
 # Contributing to SLAC
 
 SLAC is a small language on purpose. Changes should keep it small: the linter is
-**zero-dependency** (stock Python 3.8+), diagnostics read like Python exceptions,
+**zero-dependency** (stock Python 3.9+), diagnostics read like Python exceptions,
 and every bundled example **must lint clean**.
 
 ## Core design principles

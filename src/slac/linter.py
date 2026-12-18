@@ -2,7 +2,7 @@
 """
 slac_lint.py — the SLAC type-checker + linter (SLAC v0.1.0).
 
-Zero-dependency: runs on a stock Python 3.8+. If PyYAML is installed it is used
+Zero-dependency: runs on a stock Python 3.9+. If PyYAML is installed it is used
 for frontmatter parsing; otherwise a small bundled parser handles the SLAC subset
 (see frontmatter.py; both give the same data, SLAC_NO_PYYAML=1 forces the bundled one).
 
