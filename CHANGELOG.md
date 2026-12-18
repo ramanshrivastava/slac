@@ -5,21 +5,64 @@ All notable changes to SLAC are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-> **Draft notice.** SLAC is **v0.0.1** — a first draft. Breaking changes to the
-> language, schema, and diagnostics are expected before **0.1.0**. Pin the
-> `version` field in your loops and read this file before upgrading.
+> **Draft notice.** SLAC **0.1.0** is still a draft. Breaking changes to the
+> language, schema, and diagnostics are possible before 1.0. Pin the `version`
+> field in your loops and read this file before upgrading.
 
-## [Unreleased]
+## [Unreleased] — 0.1.0
+
+Facts come from commands, not from a model's report; and fewer model calls.
 
 ### Added
-- **`slac run` — the execution engine (Phase A).** Runs a validated loop directly:
-  pre-flight lint gate → fetch context → maker → **separate** checker → evaluate
-  `until` over the checker's reported signals → append `log.md` → cap check. The
-  default `claude_cli` backend shells out to the user's logged-in `claude` CLI
-  (no API key, no metered billing); `--dry-run` shows the plan without spawning.
-  New modules: `runner.py`, `evaluator.py`, `state.py`, `backends/`.
+- **`checks:` — commands the engine runs after the maker.** A check `n` gives
+  `until` the engine-owned signals `n.pass`, `n.exit` and `n.timed_out`. `pass` is
+  a restricted expression over `exit` and `timed_out` (default `exit == 0`);
+  `timeout` defaults to 600 s and kills the whole process group. Failed check
+  output is written to `log.md` so the next maker turn sees why.
+- **`checker.approved`** — the checker's `done` verdict, always available.
+  Engine-owned signals always win: a checker-reported value for a check,
+  `checker` or an always-available signal is discarded and noted in the log.
+- **`protect:`** — globs the maker must not change; the loop file is always
+  protected. Content-hash snapshots (works outside git) before and after each
+  maker turn. The policy is one small function, `protect.on_tamper`; by default a
+  change ends the run as `blocked`.
+- **`stall_after:`** — end as `stalled` after N iterations in a row with identical
+  check results.
+- **Named terminal states and exit codes.** Every `slac run` ends in exactly one
+  of `done` (0), `exhausted` (1), `error` (4), `blocked` (5), `stalled` (6),
+  printed and written to the `log.md` marker. 2 (refused) and 3 (engine
+  unavailable) are unchanged.
+- **New diagnostics:** `SignalAttributeError` (error: `until` reads a field a
+  check doesn't define, e.g. `tests.passed`), `NoChecksWarning`,
+  `UnusedCheckerWarning`, `NoProtectWarning`; check names that collide with a
+  signal, an always-available signal, `checker` or a keyword are a `ValueError`.
+- `agents.<role>.engine` is legal in the schema (the runner already read it).
+- **`slac run` — the execution engine.** Pre-flight lint gate → fetch context →
+  maker → checks → checker → `until` → `log.md` → caps. The default `claude_cli`
+  backend shells out to the user's logged-in `claude` CLI (no API key, no metered
+  billing); `--dry-run` shows the plan without spawning anything.
 - The checker is told the exact dotted signal paths `until` needs (with a nested
   JSON skeleton), so structured conditions like `answer.value == 42` resolve.
+
+### Changed
+- **`until` is evaluated by a three-valued interpreter, not `eval()`.** Signals
+  not yet reported are UNKNOWN (Kleene logic). After the checks, `until` is
+  evaluated with every checker signal UNKNOWN; a definite answer means **the
+  checker is not called** that iteration. Stricter typing: only a real bool is a
+  truth value, and comparing different kinds (`"5" >= 1`) is UNKNOWN, i.e. not
+  met. `tests.pass` parses even though `pass` is a Python keyword.
+- The checker now gets the context **re-fetched after the maker's turn** (it used
+  to get the context the maker saw) plus the engine's check results.
+- `agents.checker.mode` now changes the checker's instructions (`refute`: try to
+  disprove; `confirm`: confirm from the evidence). `isolation` and `schedule` are
+  announced once as not enforced by `slac run` instead of being silently ignored.
+- `--maker-engine`/`--checker-engine` now override `agents.<role>.engine`; before,
+  the loop file won over the CLI default.
+- A prose `until` means "every check passes and the checker says done".
+- The examples and the `slac new` scaffold use `checks` and `protect` and lint
+  clean under `--strict`. `make lint` is strict; `make check` runs the suite under
+  both YAML parsers.
+- Version 0.1.0 (package, schema, scaffold, SPEC).
 
 ### Fixed
 - **Both YAML paths now give the same data.** With PyYAML installed, an unquoted
@@ -37,11 +80,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The test suite runs under both parsers (`SLAC_NO_PYYAML=1` forces the bundled
   one); CI gains a PyYAML leg, pip caching, `concurrency` with
   `cancel-in-progress`, and a timeout on every job.
+- The `log.md` state marker can no longer be cut short by a signal value that
+  contains `-->`.
+- Context commands that time out kill their process group, so a child process
+  can't keep the run waiting.
 
 ### Planned
-- Multi-engine: a `codex_cli` backend + a file-lock message bus so the maker and
-  checker can run on different engines at once (cross-engine verification).
-- Language: `params`/variables, fan-out, composition/sub-loops, conditionals/retries.
+- A compiler: a typed plan of the loop, static bounds on model calls, and
+  `slac compile --target json|claude-code|codex` with a report of every guarantee
+  a target can't enforce.
+- Multi-engine: a `codex_cli` backend so the maker and checker can run on
+  different engines.
+- Language: `params`/variables, fan-out, composition/sub-loops.
 - Editor support — syntax highlighting and inline diagnostics for `.slac.md`.
 
 ## [0.0.1] - 2026-06-18

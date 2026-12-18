@@ -36,7 +36,10 @@ actions, not goal-completion review.
 |---|---|---|
 | `# Goal` + `agents.maker.instructions` | `Goal.objective` | The maker's intent becomes the objective. |
 | `budget.tokens` | `Goal.token_budget` | Direct match — triggers `BudgetLimited`. |
-| `until` | **a separate checker, not `update_goal`** | SLAC forbids the maker self-declaring done. The engine runs `agents.checker` (a second `spawn_agent`) and evaluates `until` from its report. |
+| `until` | **engine-run checks + a separate checker, not `update_goal`** | SLAC forbids the maker self-declaring done. The engine runs the `checks`, then `agents.checker` (a second `spawn_agent`) only if the checks leave `until` open, and evaluates `until`. |
+| `checks` | shell commands the engine runs after each turn | **Not native.** Their exit codes are the facts `until` reads; no model reports them. |
+| `protect` | hash the paths before the maker's turn, compare after | **Not native.** A change ends the run (`blocked`) by default. |
+| `stall_after` | compare check results across turns | **Not native.** |
 | `agents.maker` | the working model on the thread | — |
 | `agents.checker` | a second agent via `spawn_agent` | **Not native to `/goal`.** SLAC adds it; model can differ via the `model` override. |
 | `context` | gathered and supplied to the thread | `cmd`/`file`/`okf`/`mcp` resolved to text. |
@@ -49,10 +52,16 @@ actions, not goal-completion review.
 
 ## What the engine must add (because `/goal` doesn't)
 
-1. **Replace self-completion with a checker** — do **not** let the maker call
-   `update_goal(status="complete")` unchecked. Run `agents.checker` and only mark
-   the goal complete when it confirms `until`. This is the single most important
+1. **Replace self-completion with checks and a checker** — do **not** let the
+   maker call `update_goal(status="complete")` unchecked. Run the `checks`
+   yourself, run `agents.checker` when they leave `until` open, and only mark the
+   goal complete when `until` is met. This is the single most important
    difference; it's why a SLAC loop on Codex is safer than a bare `/goal`.
 2. **Portable state** — write `log.md` rather than relying on Codex's internal
    memories DB, so the same loop runs identically on Claude Code.
-3. **Iteration cap** — honor `max_iterations` in addition to `budget`.
+3. **Iteration cap and endings** — honor `max_iterations` and `stall_after` in
+   addition to `budget`, `protect` the listed paths, and end each run in one named
+   state (`done`, `exhausted`, `error`, `blocked`, `stalled`).
+
+> This mapping reflects the Codex source read when it was written (see above). It
+> has not been re-verified against current Codex documentation for v0.1.0.
