@@ -3,8 +3,9 @@ name: run-slac-loop
 description: >
   Run an agentic coding loop defined in a .slac.md file. Use when the user asks
   to "run", "start", or "kick off" a SLAC loop, or points at a *.slac.md file.
-  Validates the loop, then executes it with `slac run`, or by driving the maker,
-  the engine-run checks and a separate checker subagent by hand.
+  Validates the loop, then executes it with `slac run`, compiles it onto /goal
+  with `slac compile`, or drives the maker, the engine-run checks and a separate
+  checker subagent by hand.
 ---
 
 # Running a SLAC loop in Claude Code
@@ -37,12 +38,33 @@ slac run THE_FILE.slac.md --dry-run   # show the plan: checks, signals, caps
 slac run THE_FILE.slac.md             # exit 0 done, 1 exhausted, 4 error, 5 blocked, 6 stalled
 ```
 
+`--dry-run` also shows the loop's static bounds: the best and worst case number
+of model calls, which signals the engine owns, and which steps never call a model.
+
 Only drive the loop by hand (Steps 3–4) when the user wants it to run inside this
 session.
 
+### Or compile it onto `/goal`
+
+```bash
+slac compile THE_FILE.slac.md --target claude-code > goal.sh
+```
+
+This writes a `sh` script: a maker prompt that has the agent run every check and
+print `SLAC-CHECK <name> exit=<code> timed_out=<true|false>`, and a `/goal`
+condition (at most 4,000 characters) over those lines. `sh goal.sh` runs it
+headless (`claude -p "/goal …" --permission-mode auto`); its header says how to
+set the goal in an interactive session instead. **Read the script's LOSS REPORT
+to the user first.** `/goal`'s evaluator reads only the conversation, so the
+checks become the agent's claims, and `protect`, `budget`, `stall_after` and the
+terminal states are not enforced.
+
 ## Step 3 — Read the loop into a run plan
 
-Parse the frontmatter + body and extract:
+`slac compile THE_FILE.slac.md --target json` prints the loop's typed plan
+(`slac.plan/1`): the steps in order, the checks, the signals with their owners,
+the caps and the protected paths. Use it, or parse the frontmatter + body and
+extract:
 
 - `# Goal` and `agents.maker.instructions` → the maker's task
 - `context` → fetch each item (`cmd` output, `file` globs, `okf` links, `mcp`

@@ -43,6 +43,30 @@ Facts come from commands, not from a model's report; and fewer model calls.
   billing); `--dry-run` shows the plan without spawning anything.
 - The checker is told the exact dotted signal paths `until` needs (with a nested
   JSON skeleton), so structured conditions like `answer.value == 42` resolve.
+- **A typed plan (`slac.plan/1`).** A linted loop lowers to one plan
+  (`src/slac/ir.py`): the steps of an iteration, each typed by what it may
+  decide (`EXECUTE` context and checks never call a model; `GENERATE`, the
+  maker, never chooses the next step; `DECIDE`, the checker, has a closed, typed
+  output), plus the parsed `until`, signal owners, caps, protected paths and
+  terminal states. It is plain JSON and round-trips.
+- **Static bounds on model calls** (`src/slac/analysis.py`), shown by
+  `slac run --dry-run` and `slac compile`: best and worst case calls (worst =
+  iteration cap x (maker + checker when the checks can leave `until` open);
+  "unbounded" without an iteration cap), engine-owned vs model-reported signals,
+  and the steps that never call a model. Tests run a matrix of loops on a fake
+  backend and check the real call counts never exceed the bound.
+- **`slac compile FILE --target json | claude-code | codex`.** `json`: the plan
+  and its analysis. `claude-code`: a `sh` script for Claude Code `/goal`
+  (v2.1.139+): a maker prompt that has the agent run every check and print
+  `SLAC-CHECK <name> exit=<code> timed_out=<true|false>`, a condition over those
+  lines (at most 4,000 characters; longer is an error, not a truncation) ending
+  "Or stop after N turns", and the headless command. `codex`: the Codex `/goal`
+  objective (0.128.0+) with verification written into it, since the working
+  model marks its own goal complete; anything the official cookbook doesn't
+  state is labelled unverified. Every non-JSON target prints a **loss report**
+  (`LOST` / `WEAKENED` / `CHANGED`) of the guarantees it cannot enforce. Like
+  `slac run`, it refuses a loop with lint errors (exit 2); a loop it cannot lower
+  is exit 1.
 
 ### Changed
 - **`until` is evaluated by a three-valued interpreter, not `eval()`.** Signals
@@ -63,6 +87,15 @@ Facts come from commands, not from a model's report; and fewer model calls.
   clean under `--strict`. `make lint` is strict; `make check` runs the suite under
   both YAML parsers.
 - Version 0.1.0 (package, schema, scaffold, SPEC).
+- `slac run` interprets the plan instead of the internal `Loop` object, which is
+  gone; behaviour is unchanged. The 20-iteration backstop for a loop with no cap
+  now lives in the plan, so `--dry-run`, `compile` and the run agree on it.
+  `--dry-run` lists the typed steps and the model-call bounds.
+- `mappings/codex.md` and `integrations/codex/AGENTS.md` now state only what the
+  official Codex cookbook states. The earlier details from a read of the Codex
+  source (`token_budget`, `update_goal`, `spawn_agent`, `approvals_reviewer`,
+  `spawn_agents_on_csv`, goal statuses) are marked unverified or removed.
+  `mappings/claude-code.md` documents `/goal` from the official docs.
 
 ### Fixed
 - **Both YAML paths now give the same data.** With PyYAML installed, an unquoted
@@ -86,9 +119,6 @@ Facts come from commands, not from a model's report; and fewer model calls.
   can't keep the run waiting.
 
 ### Planned
-- A compiler: a typed plan of the loop, static bounds on model calls, and
-  `slac compile --target json|claude-code|codex` with a report of every guarantee
-  a target can't enforce.
 - Multi-engine: a `codex_cli` backend so the maker and checker can run on
   different engines.
 - Language: `params`/variables, fan-out, composition/sub-loops.

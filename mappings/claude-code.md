@@ -1,7 +1,9 @@
 # Mapping: SLAC → Claude Code (`/loop`)
 
 How a validated `.slac.md` *lowers* onto Claude Code's loop primitives. This is the
-"back-end" of the SLAC compiler for the Claude Code target.
+"back-end" of the SLAC compiler for the Claude Code target: `slac compile
+--target claude-code` emits the `/goal` lowering below; the `/loop` lowering is by
+hand.
 
 > Source read for this mapping (Claude Code repo):
 > `src/skills/bundled/loop.ts`, `src/utils/cronScheduler.ts`,
@@ -34,16 +36,47 @@ each fire.
 `CronDelete` or 7-day expiry. It never asks "was the goal met?" That is the job SLAC
 adds on top.
 
-## And `/goal`
+## And `/goal`: `slac compile --target claude-code`
 
-Claude Code's `/goal` does keep the judge apart from the worker: a separate small
-model reads the transcript and decides whether the goal's condition holds. It
-only **reads the transcript** and **cannot run commands**, so it can only know
-"the tests pass" if the transcript shows it. Lowering a SLAC loop onto `/goal` by
-hand therefore means telling the maker to run every `checks` command and print its
-exit code each turn, and writing the condition over those printed facts. That is
-weaker than `slac run`: the agent, not the engine, runs the commands, and nothing
-enforces `protect`, `stall_after` or the terminal states.
+> **Source:** the official docs, [code.claude.com/docs/en/goal](https://code.claude.com/docs/en/goal).
+
+What `/goal` is (verified):
+
+- The condition is **free text, at most 4,000 characters**.
+- A **separate small, fast model** judges it **from the conversation only**: it
+  "doesn't run commands or read files independently".
+- There is **no default turn, token or time cap**, but a clause such as
+  "or stop after 20 turns" can be added to the condition.
+- Headless: `claude -p "/goal <condition>" --permission-mode auto`.
+- A goal is **session state, one per session**. Requires Claude Code v2.1.139+.
+
+So `/goal` does keep the judge apart from the worker, but the judge can only know
+"the tests pass" if the transcript shows it. `slac compile THE_FILE --target
+claude-code` therefore emits a `sh` script with two texts:
+
+- **the maker prompt**: the goal, the maker's instructions, "refresh your context
+  each turn", and "run every check below yourself and print one line per check,
+  exactly `SLAC-CHECK <name> exit=<code> timed_out=<true|false>`", plus the
+  protected paths and boundaries;
+- **the condition**: `until` over those printed lines, with a legend for every
+  signal (`tests.pass`: the latest `SLAC-CHECK tests` line satisfies `exit == 0`;
+  `consecutive_green`: how many check rounds in a row satisfied the rest; a
+  model-reported signal: judged from the transcript), the checker's `mode` and
+  instructions, and `Or stop after N turns` for `max_iterations`. Over 4,000
+  characters is an error, never a truncation.
+
+Run the script for the headless form, which passes the maker prompt with
+`--append-system-prompt`. (That is a Claude Code CLI flag, not part of the
+`/goal` page above.) Or follow its header: send the maker prompt as your first
+message, then `/goal <condition>`.
+
+What the lowering cannot keep (the script's loss report says which apply to the
+loop): the **engine** runs no command, so a misreported `SLAC-CHECK` line counts
+as a fact (*weakened*); the evaluator cannot run commands or read files, and
+`agents.checker.model` is not used (*weakened*); `max_iterations` becomes a turn
+clause the evaluator judges (*weakened*); `budget`, `protect`, `stall_after`,
+the terminal states and their exit codes are *lost*; `log.md` is not written
+(*changed*). SPEC §9.4 has the full table.
 
 ## Field-by-field lowering
 
@@ -79,4 +112,4 @@ enforces `protect`, `stall_after` or the terminal states.
 5. **State** — read/write `log.md` so the loop has memory across fires.
 
 `slac run` does all of this itself; this mapping is for running a loop inside
-Claude Code by hand.
+Claude Code by hand, on `/loop`, or on `/goal` with `slac compile`.

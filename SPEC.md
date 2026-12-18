@@ -4,8 +4,9 @@
 
 > Status: draft (v0.1.0). The language is small on purpose. This document is the
 > normative reference; the JSON Schema (`src/slac/slac.schema.json`) and the linter
-> (`src/slac/linter.py`, exposed as `slac lint`) implement it, and `slac run`
-> (`src/slac/runner.py`) executes it.
+> (`src/slac/linter.py`, exposed as `slac lint`) implement it, `slac run`
+> (`src/slac/runner.py`) executes it, and `slac compile` (§9) lowers it to a typed
+> plan or onto another engine.
 
 ---
 
@@ -17,8 +18,8 @@ decides whether the goal is met — repeating until it is (or a limit is hit).
 
 SLAC describes **what the loop is**. Running a loop is the job of an **engine**:
 `slac run` (bundled), or an agent harness such as Claude Code or Codex that a loop
-is lowered onto by hand (see `mappings/`). This is the same split every
-programming language has:
+is lowered onto with `slac compile` (§9) or by hand (see `mappings/`). This is the
+same split every programming language has:
 
 ```
   LANGUAGE = a spec (what is valid)      ENGINE = the thing that runs it
@@ -115,7 +116,7 @@ Legend: **R** = required (else `MissingFieldError`); **O** = optional;
 | `schedule` | string | **O** | Cadence for automation, e.g. `"15m"`, `"daily"`, or a 5-field cron. Not enforced by `slac run` (§8.4). |
 | `isolation` | enum `none \| worktree` | **O** | Parallel-safety. Default `none`. Other value → `ValueError`. `worktree` is not enforced by `slac run` (§8.4). |
 | `max_iterations` | integer ≥ 1 | **O‡** | Runaway backstop. Absent *and* no `budget` → `RunawayWarning`. |
-| `budget` | mapping `{tokens?, minutes?}` | **O** | Resource ceiling. Maps to Codex `token_budget`. |
+| `budget` | mapping `{tokens?, minutes?}` | **O** | Resource ceiling, per run. A Codex goal can be budget-limited (§9.3). |
 | `version` | string | **O** | SLAC version this file targets. Default `"0.1.0"`. |
 | `title`, `description`, `tags`, `timestamp` | OKF | **O** | Inherited from OKF verbatim. |
 
@@ -401,7 +402,7 @@ checks never stalls.
 
 `max_iterations` counts iterations across runs (the count is kept in `log.md`;
 delete it to start over). `budget.tokens` and `budget.minutes` apply to one run. A
-loop with no cap at all gets a backstop of 20 iterations. `log.md` is
+loop with no cap at all gets a backstop of 20 iterations (in its plan, §9.1). `log.md` is
 human-readable markdown with one machine-readable marker per section; its recent
 tail is given to the maker each iteration as memory.
 
@@ -413,7 +414,114 @@ of silently ignoring them.
 
 ---
 
-## 9. Versioning
+## 9. The plan and compilation
+
+### 9.1 One typed plan
+
+A validated loop is lowered to one **plan** (`slac.plan/1`, `src/slac/ir.py`).
+`slac run` interprets the plan and never reads the frontmatter; every compile
+target reads the plan too. One iteration is an ordered list of steps, and each
+step's **kind** says what it may decide:
+
+| step | kind | calls a model | decides control flow |
+|---|---|---|---|
+| `context` | `EXECUTE` | never | no |
+| `maker` | `GENERATE` | yes | **never**: free text; it does not choose the next step |
+| `checks` | `EXECUTE` | never | through its results, which are engine-owned signals |
+| `checker` | `DECIDE` | only when the checks leave `until` open | through a closed, typed output: the signal paths it `reports`, plus `checker.approved` |
+
+The order is fixed by §8.1; `checker` is absent when no checker is declared. The
+plan also carries `until` (as written, its form, the expression the engine
+evaluates (a prose `until` lowers to `<each check>.pass and checker.approved`),
+and its parsed tree), every signal `until` reads with its owner (`engine` or
+`model`), the caps (a loop with no cap at all gets `max_iterations: 20`, marked
+`backstop`), the protected paths, `state`, `boundaries`, the terminal states, and
+notes on settings `slac run` does not enforce.
+
+A plan is plain JSON and round-trips: reading back what was written gives an
+equal plan. Keys derived from the rest (`until.tree`, and `analysis` when
+`slac compile` adds it) are recomputed, never read back.
+
+### 9.2 Static analysis
+
+Computed from the plan before anything runs, and shown by `slac run --dry-run`
+and `slac compile`:
+
+- **Worst case**: the most model calls a run can make. Each iteration calls the
+  maker once, plus the checker once when the checks can leave `until` open; times
+  the iteration cap. **Unbounded** when there is no iteration cap (a `budget`
+  stops a run, but does not bound how many calls it makes).
+- **Best case**: the fewest model calls a fresh run (no `log.md` yet) needs to
+  end `done`; or a statement that `done` is unreachable within the cap.
+- Which signals the engine owns and which a model reports, and which steps never
+  call a model (the `EXECUTE` steps, and the checker when the checks and counters
+  always decide `until`).
+
+`until` is evaluated abstractly: each signal stands for every value it could take
+(a check's `pass` is true or false, its `exit` any number; a model-reported
+signal is UNKNOWN before the checker and anything after it), and each
+sub-expression gives the set of truth values it could have, under the Kleene
+rules of §5.2. The sets over-approximate the runtime, so the bounds are safe: a
+run never makes more calls than the worst case, and never ends `done` with fewer
+than the best case. For `examples/pr_babysitter.slac.md`: best case 4 (two green
+iterations, each needing the checker for `api.unchanged`), worst case 40.
+
+### 9.3 `slac compile`
+
+```
+slac compile FILE --target json | claude-code | codex   [-o OUT]
+```
+
+Like `slac run`, it refuses a loop with lint errors (exit 2). A loop that cannot
+be lowered onto the target is exit 1 and nothing is written. Lint warnings go to
+stderr, so stdout is only the compiled output.
+
+- **`json`**: the plan, plus its static analysis under `analysis`.
+- **`claude-code`**: a POSIX `sh` script for Claude Code `/goal` (v2.1.139+). The
+  `/goal` evaluator is a separate small model that judges the condition from the
+  conversation only; it does not run commands or read files. So the maker prompt
+  tells the agent to run every check itself each turn and print
+  `SLAC-CHECK <name> exit=<code> timed_out=<true|false>`, and the condition is
+  `until` over those lines, with a legend for every signal, the checker's mode and
+  instructions, and `Or stop after N turns` for `max_iterations` (`/goal` has no
+  default turn, token or time cap). The condition may be at most 4,000
+  characters; a longer one is an error, never truncated. Run the script for the
+  headless form (`claude -p "/goal <condition>" --permission-mode auto`, the
+  maker prompt passed with `--append-system-prompt`), or follow its header to set
+  the goal in an interactive session. A goal is session state, one per session.
+- **`codex`**: the objective for Codex `/goal <outcome>` (Codex 0.128.0+). In
+  Codex the **working model** marks its goal complete, when it judges the
+  evidence supports it; there is no separate evaluator. So verification is
+  written into the goal text: the checks to run and print, and "mark this goal
+  complete only when `until` holds, verified by the SLAC-CHECK lines of your
+  latest round". The output also gives `budget.tokens`, because a Codex goal can
+  be budget-limited. How a budget is set and whether it counts tokens, any
+  flags, headless or `codex exec` use, goal tool names and any turn or time limit
+  are not in the official documentation; the output labels each one
+  **UNVERIFIED**.
+
+### 9.4 The loss report
+
+Compiling never silently weakens a loop. Every non-JSON target ends with a
+**loss report**: each guarantee `slac run` enforces that the target cannot, for
+the features this loop uses, marked `LOST` (not enforced at all), `WEAKENED`
+(enforced by a model, or only partly) or `CHANGED` (different behaviour).
+
+| `slac run` guarantee | `claude-code` | `codex` |
+|---|---|---|
+| engine-run `checks` | WEAKENED: the agent runs them and prints the results; the evaluator reads the transcript | WEAKENED: the working model runs them and reports the results |
+| a separate checker | WEAKENED: the evaluator is a separate model but cannot run commands or read files | LOST: the working model marks its own goal complete |
+| `protect` | LOST | LOST |
+| `max_iterations` | WEAKENED: `Or stop after N turns`, judged by the evaluator | LOST: an instruction to the model only |
+| `budget.tokens` | LOST | WEAKENED: budget-limited goals exist; how to set one is unverified |
+| `budget.minutes` | LOST | LOST |
+| `stall_after` | LOST | LOST |
+| terminal states and exit codes | LOST | LOST |
+| `state` (`log.md`) | CHANGED: the session is the memory | CHANGED: the goal is thread state |
+
+---
+
+## 10. Versioning
 
 SLAC uses semantic versioning. This is **v0.1.0**. Loops written for v0.0.1 still
 validate and run; they get `NoChecksWarning`. A file may pin the version it targets
@@ -422,19 +530,19 @@ Breaking changes are still possible before 1.0.
 
 ---
 
-## 10. Relationship to the engines (summary)
+## 11. Relationship to the engines (summary)
 
 | SLAC field | Claude Code | Codex `/goal` |
 |---|---|---|
 | `schedule` | `/loop` `CronTask.cron` (interval cron) | automation cadence |
-| `until` | `/goal`'s condition is judged by a small model reading the transcript; it cannot run commands | `objective` + self-`update_goal` |
+| `until` | the `/goal` condition, judged by a separate small model from the transcript; it cannot run commands (`slac compile --target claude-code`) | written into the `/goal` objective; the working model marks it complete (`slac compile --target codex`) |
 | `checks` | *(none — the engine must run the commands itself, or have the agent print each exit code for the evaluator to read)* | *(none)* |
 | `protect` | *(none)* | *(none)* |
-| `agents.maker` | the session / a subagent | `spawn_agent` |
-| `agents.checker` | a second subagent | a second `spawn_agent` (SLAC-added) |
-| `budget` | — | `token_budget` |
+| `agents.maker` | the session / a subagent | the working model on the thread |
+| `agents.checker` | a second subagent, or the `/goal` evaluator | *(none: the working model judges its own goal)* |
+| `budget` | — (no token or time cap) | a budget-limited goal (how to set it: unverified) |
 | `isolation: worktree` | (manual) | (manual) |
 | `state` | disk `log.md` | disk `log.md` (vs Codex's SQLite memories) |
 
-Full details, with source citations, in `mappings/claude-code.md` and
-`mappings/codex.md`.
+Full details, with sources, in `mappings/claude-code.md` and `mappings/codex.md`;
+what each compile target cannot enforce is in §9.4.
