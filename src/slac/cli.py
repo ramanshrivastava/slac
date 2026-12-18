@@ -12,6 +12,7 @@ import os
 import sys
 
 from . import __version__
+from .compiler import TARGETS, compile_file
 from .linter import run as lint_run
 from .runner import run as run_loop
 
@@ -112,6 +113,10 @@ def cmd_run(args):
     )
 
 
+def cmd_compile(args):
+    return compile_file(args.file, args.target, output=args.output)
+
+
 def cmd_new(args):
     name = args.name
     if not name.replace("_", "a").isalnum() or not name[0].isalpha() or not name.islower():
@@ -178,6 +183,18 @@ def build_parser():
     pr.add_argument("--permission-mode", default="default",
                     help="permission mode passed to the CLI backend")
     pr.set_defaults(func=cmd_run)
+
+    pc = sub.add_parser(
+        "compile", help="lower a loop: its typed plan, or a /goal for another engine",
+        description="Lower a loop. json: the typed plan (slac.plan/1) and its static "
+                    "analysis. claude-code / codex: a /goal lowering with a loss report "
+                    "of every guarantee the target cannot enforce. Exit codes: 0 ok, 1 "
+                    "cannot be lowered onto the target, 2 refused (lint errors).")
+    pc.add_argument("file", help="the .slac.md loop to compile")
+    pc.add_argument("--target", choices=sorted(TARGETS), default="json",
+                    help="what to compile to (default: json)")
+    pc.add_argument("-o", "--output", help="write to this file instead of stdout")
+    pc.set_defaults(func=cmd_compile)
 
     pn = sub.add_parser("new", help="scaffold a starter loop that lints clean")
     pn.add_argument("name", help="snake_case loop name")

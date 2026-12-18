@@ -368,9 +368,14 @@ def lower(path, text=None):
 
 
 def _signals(until, check_names, declared, has_checker):
-    out = []
-    for path in sorted(until_mod.paths(until.expression)):
-        root, _, attr = path.partition(".")
+    """Every path `until` reads, in the order it first reads them."""
+    out, seen = [], set()
+    for root, attrs in until_mod.references(until.condition):
+        path = ".".join((root,) + attrs)
+        if path in seen:
+            continue
+        seen.add(path)
+        attr = attrs[0] if attrs else ""
         if root in check_names:
             out.append(Signal(path, "engine", "check %s" % root,
                               "int" if attr == "exit" else "bool"))
