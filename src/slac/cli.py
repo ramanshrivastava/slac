@@ -23,7 +23,7 @@ title: {title}
 description: TODO — one sentence on what this loop achieves.
 
 context:
-  - cmd: echo "TODO: real fuel (commands, files, signals)"
+  - cmd: 'echo "TODO: real fuel (commands, files, signals)"'
   - signal: ci          # fills ci.green; declare every signal used in `until`
 
 agents:

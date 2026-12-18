@@ -21,6 +21,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The checker is told the exact dotted signal paths `until` needs (with a nested
   JSON skeleton), so structured conditions like `answer.value == 42` resolve.
 
+### Fixed
+- **Both YAML paths now give the same data.** With PyYAML installed, an unquoted
+  `timestamp: 2026-06-18T00:00:00Z` became a `datetime` and every example failed
+  lint (`'timestamp' must be of type string`). PyYAML now runs through a
+  SafeLoader that leaves timestamps as written, and parsed data is normalised
+  (dates to ISO-8601 strings, keys to strings). The bundled parser uses PyYAML's
+  YAML 1.1 scalar rules (`yes`, `010`, `10:30`, `1.`), handles quotes the way
+  YAML does (`don't` is not a quote; `\"` and `''` escapes), and rejects what it
+  cannot parse faithfully instead of guessing.
+- **A YAML error is a `SLACSyntaxError` with a line number**, never a traceback.
+- **`slac new` emitted invalid YAML** (`- cmd: echo "TODO: real fuel (...)"`: a
+  plain value containing `': '`). PyYAML rejected it, the bundled parser accepted
+  it. The scaffold now quotes it, and the bundled parser rejects the case too.
+- The test suite runs under both parsers (`SLAC_NO_PYYAML=1` forces the bundled
+  one); CI gains a PyYAML leg, pip caching, `concurrency` with
+  `cancel-in-progress`, and a timeout on every job.
+
 ### Planned
 - Multi-engine: a `codex_cli` backend + a file-lock message bus so the maker and
   checker can run on different engines at once (cross-engine verification).

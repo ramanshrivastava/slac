@@ -5,19 +5,22 @@ SRC := PYTHONPATH=src
 
 .DEFAULT_GOAL := help
 
-.PHONY: help lint test check new install install-dev hooks clean
+.PHONY: help lint test test-bundled check new install install-dev hooks clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) \
 		| awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}'
 
-lint: ## Lint the bundled example loops
-	$(SRC) $(PY) -m slac lint examples/*.slac.md
+lint: ## Lint the bundled example loops (strict, as CI does)
+	$(SRC) $(PY) -m slac lint --strict examples/*.slac.md
 
-test: ## Run the test suite (stdlib unittest, zero deps)
+test: ## Run the test suite (stdlib unittest; uses PyYAML if installed)
 	$(SRC) $(PY) -m unittest discover -s tests -v
 
-check: lint test ## Lint + test (what CI runs)
+test-bundled: ## Run the test suite with the bundled YAML parser forced
+	SLAC_NO_PYYAML=1 $(SRC) $(PY) -m unittest discover -s tests
+
+check: lint test test-bundled ## Lint + test under both YAML parsers (what CI runs)
 
 new: ## Scaffold a loop: make new NAME=my_loop
 	$(SRC) $(PY) -m slac new $(NAME)
