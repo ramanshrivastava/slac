@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "slac-lang"
-version = "0.0.1"
+version = "0.1.0"
 description = "Structured Language for Agentic Coding — a spec and linter for agentic coding loops."
 readme = "README.md"
 requires-python = ">=3.8"

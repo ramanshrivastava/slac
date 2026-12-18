@@ -1,19 +1,25 @@
 ---
 type: slac.loop
 loop: flaky_hunter
-version: 0.0.1
+version: 0.1.0
 title: Flaky Test Hunter
-description: Find and kill flaky tests, proving stability with consecutive green runs.
+description: Find and kill flaky tests, proving stability with repeated green runs.
 tags: [ci, flaky, quality]
 timestamp: 2026-06-18T00:00:00Z
 
-schedule: daily          # runs as a morning automation
+schedule: daily          # for an engine's scheduler; `slac run` runs once, now
 
 context:
-  - cmd: gh run list --limit 50 --json conclusion,databaseId
+  - cmd: gh run list --limit 50 --json conclusion,databaseId,headSha
   - file: "tests/**/*.py"
-  - signal: flaky         # fills flaky.count (suspected flaky tests remaining)
-  - signal: suite         # fills suite.green_streak (consecutive all-green runs)
+
+checks:
+  stress:                # the whole suite, 20 times; one red run fails the check
+    cmd: "for i in $(seq 20); do pytest -q -x || exit 1; done"
+    timeout: 3600
+
+protect: [".github/**", "pytest.ini", "pyproject.toml"]   # no sneaking in retries
+stall_after: 4
 
 agents:
   maker:
@@ -26,10 +32,11 @@ agents:
     model: opus
     mode: refute
     instructions: |
-      Re-run each touched test many times. Reject the fix unless it is green on
-      every run and the assertion strength is preserved.
+      The engine has run the suite 20 times and it was green every time. Read the
+      diff: reject the fix if any assertion got weaker, a test was skipped or
+      deleted, or a sleep or retry hides the race instead of removing it.
 
-until: flaky.count == 0 and suite.green_streak >= 5
+until: stress.pass and checker.approved and consecutive_green >= 2
 
 state: ./log.md
 
@@ -47,15 +54,17 @@ budget:
 
 # Goal
 
-Drive the suite to zero suspected flaky tests, proven by five consecutive all-green
-runs. Stability must come from determinism, not from hidden retries.
+Drive the suite to zero flaky tests, proven by 20 consecutive green runs on two
+iterations in a row. Stability must come from determinism, not from hidden
+retries.
 
 ## Evaluation
 
-The `checker` re-runs touched tests repeatedly; a fix counts only if every run is
-green and the assertions are as strong as before.
+The engine runs the suite 20 times after every maker turn. While any run is red,
+the checker is not called. Once the stress check passes, the checker reads the
+diff and approves only if the assertions are as strong as before.
 
 ## Boundaries
 
-Masking flakiness with retries or weakened assertions is forbidden — it trades a
-visible problem for an invisible one.
+Masking flakiness with retries or weakened assertions is forbidden. CI config and
+the pytest configuration are protected, so retries can't be switched on there.
